@@ -1,0 +1,14 @@
+{
+  "name": "lostgradient",
+  "description": "Lost Gradient plugins for local project history.",
+  "owner": {
+    "name": "Lost Gradient"
+  },
+  "plugins": [
+    {
+      "name": "historian",
+      "source": "./claude/historian",
+      "description": "Browse local project history and decision evidence."
+    }
+  ]
+}
