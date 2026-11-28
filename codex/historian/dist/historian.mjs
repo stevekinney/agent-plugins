@@ -5391,7 +5391,7 @@ function shellEvidenceOutcome(evidence, outcome) {
 function isHistorianRequest(value) {
   return /^\s*(?:\/historian(?:\b|:)|<command-message>historian:)/i.test(value) || /\b(?:mcp__plugin_historian_|historian (?:history|retrospective|process retrospective|decision map|record_note|save_image|search_history|get_history|generate_artifact)|(?:retrospective|decision map) (?:with|using) historian)\b/i.test(value);
 }
-var maximumExcerptBytes = 2048, maximumCaptureBatch = 16, privatePath, assignment, recognizedToken, encoder, decoder;
+var maximumExcerptBytes = 2048, maximumCaptureBatch = 16, maximumCaptureLosses = 128, privatePath, assignment, recognizedToken, encoder, decoder;
 var init_capture_policy = __esm(() => {
   privatePath = /(?:^|[/\\])(?:\.env(?:\.[^/\\]+)?|\.npmrc|\.netrc|\.ssh|\.aws|credentials(?:\.json)?|secrets?(?:\.[^/\\]+)?|id_(?:rsa|ed25519)|[^/\\]+\.(?:pem|key|p12|pfx))(?:$|[/\\])/i, assignment = /\b((?:[A-Z0-9_]*(?:API[_-]?KEY|ACCESS[_-]?TOKEN|AUTH[_-]?TOKEN|SECRET(?:[_-]?KEY)?|PASSWORD|PASSWD|CREDENTIALS?)|TOKEN|AUTHORIZATION)["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|(?:bearer\s+)?[^\s,;]+)+/gi, recognizedToken = /\b(?:sk-(?:ant-|proj-)?[a-z0-9_-]{12,}|gh[pousr]_[a-z0-9_]{12,}|github_pat_[a-z0-9_]{12,}|xox[baprs]-[a-z0-9-]{12,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b/gi, encoder = /* @__PURE__ */ new TextEncoder, decoder = new TextDecoder("utf-8");
 });
@@ -5404,7 +5404,7 @@ function projectExcerpt(value, excludedPaths, limit) {
   }
   return excerpt(value, limit);
 }
-var identifier, count, context, captureMode, captureKind, act, usage, outcomes, tool, incomingEvidence, captureBatch, observationText = `
+var identifier, count, context, captureMode, captureKind, act, usage, outcomes, tool, incomingEvidence, captureLoss, captureEnvelope, captureBatch, observationText = `
   coalesce(note, json_extract(result, '$.text'),
     CASE WHEN json_extract(result, '$.kind') = 'tool.call'
       THEN json_extract(result, '$.tool') || ' · ' || coalesce(json_extract(result, '$.outcome'), 'unknown') ||
@@ -5470,10 +5470,16 @@ var init_capture_record = __esm(() => {
     ...event,
     text: event.text && excerpt(event.text) || void 0,
     path: event.path && evidencePath(event.projectRoot, event.path) || void 0
-  })), captureBatch = object({
-    events: array(incomingEvidence).max(maximumCaptureBatch),
-    gaps: array(context.extend({ dropped: count.positive() })).max(maximumCaptureBatch).optional()
-  }), databaseEvidence = object({
+  })), captureLoss = context.extend({
+    kind: captureKind,
+    sourceId: string2().regex(/^[\w.:-]{1,256}$/),
+    agentId: string2().regex(/^[\w.:-]{1,256}$/).optional(),
+    reason: _enum(["invalid_event", "writer_failed", "buffer_full", "shutdown_limit"])
+  }), captureEnvelope = object({
+    events: array(unknown()).max(maximumCaptureBatch),
+    gaps: array(context.extend({ dropped: count.positive() })).max(maximumCaptureBatch).optional(),
+    losses: array(captureLoss).max(maximumCaptureLosses).optional()
+  }), captureBatch = captureEnvelope.extend({ events: array(incomingEvidence).max(maximumCaptureBatch) }), databaseEvidence = object({
     kind: captureKind,
     sourceId: identifier,
     actor: act,
@@ -9660,8 +9666,18 @@ function openArchiveDatabase(dataDirectory, archiveId) {
         PRAGMA user_version = 1;
         COMMIT;
       `);
-    else if (version !== 1)
+    else if (version !== 1 && version !== 2)
       throw Error("Unsupported archive schema");
+    if (version !== 2)
+      database.transaction(() => database.exec(`
+        CREATE TABLE IF NOT EXISTS capture_losses (
+          session_id TEXT NOT NULL, kind TEXT NOT NULL, source_id TEXT NOT NULL,
+          agent_id TEXT NOT NULL, reason TEXT NOT NULL, recorded_at INTEGER NOT NULL,
+          PRIMARY KEY (session_id, kind, source_id, agent_id)
+        );
+        CREATE INDEX IF NOT EXISTS capture_losses_recorded ON capture_losses(recorded_at);
+        PRAGMA user_version = 2;
+      `));
     return database;
   } catch (error) {
     throw database.close(), error;
@@ -9671,12 +9687,10 @@ function readCaptureSettings(database) {
   let row = database.query("SELECT value FROM capture_settings WHERE id = 1").get();
   return { ...defaultCaptureSettings, ...captureSettings.parse(JSON.parse(row?.value ?? "{}")) };
 }
-function writeCapture(database, identity, events, dropped = 0, now = Date.now()) {
+function writeCapture(database, identity, events, dropped = 0, now = Date.now(), losses = []) {
   return database.transaction(() => {
     if (database.query("SELECT paused FROM archive_state WHERE id = 1").get()?.paused)
       return 0;
-    if (dropped)
-      database.run("UPDATE capture_health SET lost = lost + ?, last_failure_at = ? WHERE id = 1", [dropped, now]);
     let policy = readCaptureSettings(database), saveObservation = database.prepare(`
         INSERT INTO observations VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
         ON CONFLICT (session_id, tool_use_id) DO NOTHING`), enqueueSynthesis = database.prepare("INSERT INTO synthesis_jobs (observation_id) VALUES (?)"), inserted = 0;
@@ -9704,6 +9718,18 @@ function writeCapture(database, identity, events, dropped = 0, now = Date.now())
       if (inserted++, event.kind === "turn.complete" && event.outcome === "completed" && text && (!event.captureMode || event.captureMode === "mod"))
         enqueueSynthesis.run(receipt.id);
     }
+    if (losses.length) {
+      let saveLoss = database.prepare(`INSERT OR IGNORE INTO capture_losses
+        SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
+          SELECT 1 FROM observations WHERE session_id = ? AND tool_use_id = ?
+        )`);
+      for (let { sessionId, kind, sourceId, agentId, reason } of losses) {
+        let key = JSON.stringify(["capture", kind, sourceId, agentId ?? null]);
+        dropped += Number(saveLoss.run(sessionId, kind, sourceId, agentId ?? "", reason, now, sessionId, key).changes);
+      }
+    }
+    if (dropped)
+      database.run("UPDATE capture_health SET lost = lost + ?, last_failure_at = ? WHERE id = 1", [dropped, now]);
     return inserted;
   });
 }
@@ -10152,6 +10178,8 @@ function openArchive(dataDirectory, identity) {
         capture: settings(),
         synthesis: synthesisSummary(database, settings().automaticRequestsPerDay),
         ...database.query("SELECT lost, last_failure_at AS lastFailureAt FROM capture_health WHERE id = 1").get(),
+        captureLosses: database.query(`SELECT session_id AS session, kind, source_id AS sourceId, agent_id AS agentId, reason, recorded_at AS at
+          FROM capture_losses ORDER BY recorded_at DESC, rowid DESC LIMIT 30`).all(),
         ...database.query(`SELECT max(recorded_at) AS lastWrite, count(*) AS observations,
             (SELECT count(*) FROM synthesis_jobs WHERE status = 'pending') AS pending FROM observations`).get()
       };
@@ -10175,7 +10203,7 @@ function openArchive(dataDirectory, identity) {
       if (confirmation !== identity.archiveId)
         throw new ArchiveError("historian_purge_confirmation_required");
       database.transaction(() => {
-        database.run("UPDATE archive_state SET paused = 1 WHERE id = 1"), database.run("DELETE FROM bindings"), database.run("DELETE FROM process_reviews"), database.run("DELETE FROM observations"), database.run("DELETE FROM images"), database.run("UPDATE synthesis_owner_budget SET remaining = 0"), database.run("UPDATE capture_health SET lost = 0, last_failure_at = NULL WHERE id = 1");
+        database.run("UPDATE archive_state SET paused = 1 WHERE id = 1"), database.run("DELETE FROM bindings"), database.run("DELETE FROM process_reviews"), database.run("DELETE FROM observations"), database.run("DELETE FROM images"), database.run("UPDATE synthesis_owner_budget SET remaining = 0"), database.run("UPDATE capture_health SET lost = 0, last_failure_at = NULL WHERE id = 1"), database.run("DELETE FROM capture_losses");
       }), database.exec("PRAGMA wal_checkpoint(TRUNCATE)");
     }
   };
@@ -10399,27 +10427,45 @@ async function runCapture(args) {
   process.umask(63);
   let dataDirectory = process.env.HISTORIAN_DATA_DIRECTORY ?? join6(homedir2(), ".local", "share", "historian");
   try {
-    let host = args[0] === "hook" ? fallbackHosts.parse(args[1]) : "mod";
+    let group = function(root) {
+      let project = projects.get(root);
+      if (project)
+        return project;
+      let created = { events: [], dropped: 0, losses: [] };
+      return projects.set(root, created), created;
+    }, host = args[0] === "hook" ? fallbackHosts.parse(args[1]) : "mod";
     if (!captureEnabled(host))
       process.exit(0);
-    let input = await readEnvelope(524288), event = host === "mod" ? void 0 : fallbackEvidence(host, input), batch = host === "mod" ? captureBatch.parse(input) : { events: event ? [event] : [], gaps: [] }, projects = /* @__PURE__ */ new Map;
-    for (let event of batch.events) {
-      let project = projects.get(event.projectRoot) ?? { events: [], dropped: 0 };
-      project.events.push(event), projects.set(event.projectRoot, project);
+    let input = await readEnvelope(524288), event = host === "mod" ? void 0 : fallbackEvidence(host, input), batch = host === "mod" ? captureEnvelope.parse(input) : { events: event ? [event] : [], gaps: [], losses: [] }, projects = /* @__PURE__ */ new Map, unattributed = !1;
+    for (let value of batch.events) {
+      let parsed = incomingEvidence.safeParse(value);
+      if (parsed.success)
+        group(parsed.data.projectRoot).events.push(parsed.data);
+      else {
+        let loss = captureLoss.safeParse({ ...typeof value === "object" ? value : {}, reason: "invalid_event" });
+        if (loss.success)
+          group(loss.data.projectRoot).losses.push(loss.data);
+        else
+          unattributed = !0;
+      }
     }
-    for (let gap of batch.gaps ?? []) {
-      let project = projects.get(gap.projectRoot) ?? { events: [], dropped: 0 };
-      project.dropped += gap.dropped, projects.set(gap.projectRoot, project);
-    }
+    for (let gap of batch.gaps ?? [])
+      group(gap.projectRoot).dropped += gap.dropped;
+    for (let loss of batch.losses ?? [])
+      group(loss.projectRoot).losses.push(loss);
+    if (unattributed && !projects.size)
+      throw Error("historian_capture_invalid_event");
+    if (unattributed)
+      console.error("historian_capture_event_unattributed");
     if (!projects.size)
       return;
     await init_archive_storage();
-    for (let [projectRoot, { events, dropped }] of projects) {
+    for (let [projectRoot, { events, dropped, losses }] of projects) {
       let __stack = [];
       try {
         let identity = resolveProject(projectRoot, dataDirectory);
         const database = __using(__stack, openArchiveDatabase(dataDirectory, identity.archiveId), 0);
-        writeCapture(database, identity, events, dropped);
+        writeCapture(database, identity, events, dropped, Date.now(), losses);
       } catch (_catch) {
         var _err = _catch, _hasErr = 1;
       } finally {
@@ -23585,7 +23631,7 @@ var init_plugin = __esm(() => {
   plugin_default = {
     name: "historian",
     displayName: "Historian",
-    version: "0.1.5",
+    version: "0.1.6",
     description: "Build a local history of project decisions and their evidence, then review how you work in Claude Code.",
     author: { name: "Lost Gradient" },
     license: "MIT",
