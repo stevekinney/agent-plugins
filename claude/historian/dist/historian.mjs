@@ -5511,12 +5511,12 @@ var init_capture_record = __esm(() => {
 // source/project-identity.ts
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fsyncSync, linkSync, openSync, readFileSync, readSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 function code(error) {
   return error instanceof Error && "code" in error ? error.code : void 0;
 }
-function readMarker(path) {
+function readMarker(path, pattern) {
   let descriptor;
   try {
     descriptor = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -5526,19 +5526,19 @@ function readMarker(path) {
     throw error;
   }
   try {
-    let buffer = Buffer.alloc(37), length = readSync(descriptor, buffer, 0, buffer.length, 0), marker = buffer.toString("utf8", 0, length);
-    if (!/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(marker))
+    let buffer = Buffer.alloc(257), length = readSync(descriptor, buffer, 0, buffer.length, 0), marker = buffer.toString("utf8", 0, length);
+    if (length === buffer.length || !pattern.test(marker))
       throw new ArchiveError("historian_invalid_clone_marker");
     return marker;
   } finally {
     closeSync(descriptor);
   }
 }
-function cloneMarker(commonDirectory) {
-  let path = join(commonDirectory, markerName), existing = readMarker(path);
+function setMarker(path, pattern, marker) {
+  let existing = readMarker(path, pattern);
   if (existing)
     return existing;
-  let marker = randomUUID(), temporary = join(commonDirectory, markerName + "." + marker), descriptor;
+  let temporary = path + "." + randomUUID(), descriptor;
   try {
     descriptor = openSync(temporary, "wx", 384);
   } catch (error) {
@@ -5557,7 +5557,7 @@ function cloneMarker(commonDirectory) {
     } catch (error) {
       if (code(error) !== "EEXIST")
         throw error;
-      let winner = readMarker(path);
+      let winner = readMarker(path, pattern);
       if (!winner)
         throw new ArchiveError("historian_clone_identity_changed");
       return winner;
@@ -5567,7 +5567,57 @@ function cloneMarker(commonDirectory) {
     unlinkSync(temporary);
   }
 }
-function resolveProject(directory) {
+function archiveId(parts) {
+  return createHash("sha256").update(JSON.stringify(["historian-project-v1", ...parts])).digest("hex");
+}
+function lineageDirectory(dataDirectory) {
+  if (!isAbsolute(dataDirectory))
+    throw new ArchiveError("historian_invalid_archive_location");
+  let lineage = join(dataDirectory, "lineage");
+  return mkdirSync(lineage, { recursive: !0, mode: 448 }), lineage;
+}
+function lineageArchive(dataDirectory, lineage, root, gitId, canAdopt) {
+  let { dev, ino, birthtimeNs } = statSync(root, { bigint: !0 }), fingerprint = [dev, ino, birthtimeNs].join(":");
+  function readOrSet(id) {
+    let [, owner, archive] = lineagePattern.exec(setMarker(join(lineage, id), lineagePattern, fingerprint + ":" + (gitId ?? id)));
+    return { owner, archive };
+  }
+  let directoryId = archiveId(["directory", root]), selected = readOrSet(directoryId);
+  if (selected.owner !== fingerprint) {
+    if (directoryId = archiveId(["directory", root, fingerprint]), selected = readOrSet(directoryId), selected.owner !== fingerprint)
+      throw new ArchiveError("historian_directory_identity_changed");
+  }
+  if (!gitId)
+    return selected.archive;
+  if (selected.archive !== directoryId)
+    return gitId;
+  let claim = join(lineage, directoryId + ".git"), previous = readMarker(claim, archivePattern);
+  if (previous)
+    return previous === gitId ? directoryId : gitId;
+  if (existsSync(join(dataDirectory, "projects", gitId, "history.sqlite")) || !canAdopt?.())
+    return gitId;
+  return setMarker(claim, archivePattern, gitId) === gitId ? directoryId : gitId;
+}
+function beganWithGitInit(commonDirectory, isUnborn, hasRemote) {
+  try {
+    let descriptor = openSync(join(commonDirectory, "logs", "HEAD"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      let buffer = Buffer.alloc(4096), length = readSync(descriptor, buffer, 0, buffer.length, 0), action = buffer.toString("utf8", 0, length).split(`
+`, 1)[0]?.split("\t", 2)[1];
+      if (action?.startsWith("clone:"))
+        return !1;
+      if (action?.startsWith("commit (initial):"))
+        return !0;
+    } finally {
+      closeSync(descriptor);
+    }
+  } catch (error) {
+    if (code(error) !== "ENOENT")
+      throw error;
+  }
+  return isUnborn && !hasRemote();
+}
+function resolveProject(directory, dataDirectory) {
   if (!isAbsolute(directory))
     throw new ArchiveError("historian_invalid_project_directory");
   let projectRoot = realpathSync(directory), env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !gitVariables.test(key)));
@@ -5580,31 +5630,46 @@ function resolveProject(directory) {
     });
   }
   let repository = git("rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel", "--absolute-git-dir", "--verify", "--quiet", "HEAD^{commit}");
-  function archiveId(parts) {
-    return createHash("sha256").update(JSON.stringify(["historian-project-v1", ...parts])).digest("hex");
-  }
   if (repository.status !== 0 && repository.status !== 1) {
     if (repository.stderr && /^fatal: not a git repository\b/.test(repository.stderr))
-      return { kind: "directory", archiveId: archiveId(["directory", projectRoot]), projectRoot, worktreeRoot: projectRoot, branch: null, commit: null };
+      return { kind: "directory", archiveId: dataDirectory ? lineageArchive(dataDirectory, lineageDirectory(dataDirectory), projectRoot) : archiveId(["directory", projectRoot]), projectRoot, worktreeRoot: projectRoot, branch: null, commit: null };
     throw new ArchiveError("historian_git_identity_unavailable");
   }
   let [commonDirectory, topLevel, gitDirectory, commit, extra] = repository.stdout.replace(/\n$/, "").split(`
 `);
   if (!commonDirectory || !topLevel || !gitDirectory || extra !== void 0 || repository.status === 0 && (!commit || !/^[\da-f]{40}(?:[\da-f]{24})?$/.test(commit)))
     throw new ArchiveError("historian_git_identity_unavailable");
-  let canonicalCommonDirectory = realpathSync(commonDirectory), worktreeRoot = realpathSync(topLevel), marker = cloneMarker(canonicalCommonDirectory), head = readFileSync(join(gitDirectory, "HEAD"), "utf8").trim();
+  let canonicalCommonDirectory = realpathSync(commonDirectory), worktreeRoot = realpathSync(topLevel), marker = setMarker(join(canonicalCommonDirectory, markerName), cloneMarkerPattern, randomUUID()), gitId = archiveId(["git", canonicalCommonDirectory, marker]), id = gitId;
+  if (dataDirectory) {
+    let lineage = lineageDirectory(dataDirectory), route = join(lineage, gitId + ".archive"), existing = readMarker(route, archivePattern);
+    if (existing)
+      id = existing;
+    else {
+      let primaryRoot = worktreeRoot;
+      if (realpathSync(gitDirectory) !== canonicalCommonDirectory) {
+        let roots = git("worktree", "list", "--porcelain", "-z"), primary = roots.stdout.split("\x00\x00", 1)[0]?.split("\x00");
+        if (roots.status !== 0 || !primary?.[0]?.startsWith("worktree "))
+          throw new ArchiveError("historian_git_identity_unavailable");
+        if (primaryRoot = primary.includes("bare") ? void 0 : realpathSync(primary[0].slice(9)), primaryRoot === canonicalCommonDirectory)
+          primaryRoot = void 0;
+      }
+      let candidate = primaryRoot ? lineageArchive(dataDirectory, lineage, primaryRoot, gitId, () => beganWithGitInit(canonicalCommonDirectory, repository.status === 1, () => git("config", "--local", "--get-regexp", "^remote\\..*\\.url$").status !== 1)) : gitId;
+      id = setMarker(route, archivePattern, candidate);
+    }
+  }
+  let head = readFileSync(join(gitDirectory, "HEAD"), "utf8").trim();
   return {
     kind: "git",
-    archiveId: archiveId(["git", canonicalCommonDirectory, marker]),
+    archiveId: id,
     projectRoot,
     worktreeRoot,
     branch: head.startsWith("ref: refs/heads/") ? head.slice(16) : null,
     commit: repository.status === 0 ? commit ?? null : null
   };
 }
-var markerName = "historian-clone-id", gitVariables, ArchiveError;
+var markerName = "historian-clone-id", cloneMarkerPattern, archivePattern, lineagePattern, gitVariables, ArchiveError;
 var init_project_identity = __esm(() => {
-  gitVariables = /^(GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|GRAFT_FILE|SHALLOW_FILE|REPLACE_REF_BASE|NO_REPLACE_OBJECTS|PREFIX|CONFIG(_COUNT|_PARAMETERS|_KEY_\d+|_VALUE_\d+)?))$/;
+  cloneMarkerPattern = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/, archivePattern = /^[\da-f]{64}$/, lineagePattern = /^(\d+:\d+:\d+):([\da-f]{64})$/, gitVariables = /^(GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|GRAFT_FILE|SHALLOW_FILE|REPLACE_REF_BASE|NO_REPLACE_OBJECTS|PREFIX|CONFIG(_COUNT|_PARAMETERS|_KEY_\d+|_VALUE_\d+)?))$/;
   ArchiveError = class ArchiveError extends Error {
   };
 });
@@ -6115,7 +6180,7 @@ var init_artifact_snapshot = __esm(() => {
 
 // source/artifact-renderer.ts
 import { createHash as createHash3, randomUUID as randomUUID2 } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync as readFileSync2, realpathSync as realpathSync2, renameSync, rmSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { existsSync as existsSync2, lstatSync, mkdirSync as mkdirSync2, readFileSync as readFileSync2, realpathSync as realpathSync2, renameSync, rmSync, writeFileSync as writeFileSync2 } from "node:fs";
 import { join as join2 } from "node:path";
 function sha(value) {
   return createHash3("sha256").update(value).digest("hex");
@@ -6248,7 +6313,7 @@ ${omissions ? `<section><h2>Omissions</h2><ul>${omissions}</ul></section>` : ""}
 }
 function exportRoot(projectRoot) {
   let path = join2(projectRoot, "historian-exports");
-  if (mkdirSync(path, { recursive: !0 }), realpathSync2(path) !== path || !lstatSync(path).isDirectory())
+  if (mkdirSync2(path, { recursive: !0 }), realpathSync2(path) !== path || !lstatSync(path).isDirectory())
     throw new ArchiveError("historian_export_path_unavailable");
   return path;
 }
@@ -6287,13 +6352,13 @@ function writeArtifact(projectRoot, archiveId, snapshot) {
     omissions: snapshot.data.omissions,
     files: Object.fromEntries([...contents].map(([name, bytes]) => [name, sha(bytes)]))
   }, manifestId = sha(JSON.stringify(body)), root = exportRoot(projectRoot), destination = join2(root, manifestId);
-  if (existsSync(destination))
+  if (existsSync2(destination))
     return replayArtifact(projectRoot, archiveId, manifestId);
   let stage = join2(root, ".staging-" + randomUUID2());
-  mkdirSync(stage, { mode: 448 });
+  mkdirSync2(stage, { mode: 448 });
   try {
     if (snapshot.files.length)
-      mkdirSync(join2(stage, "media"));
+      mkdirSync2(join2(stage, "media"));
     for (let [name, bytes] of contents)
       writeFileSync2(join2(stage, name), bytes, { flag: "wx" });
     writeFileSync2(join2(stage, "manifest.json"), JSON.stringify({ manifestId, ...body }, null, 2) + `
@@ -6301,7 +6366,7 @@ function writeArtifact(projectRoot, archiveId, snapshot) {
     try {
       renameSync(stage, destination);
     } catch (error) {
-      if (!existsSync(destination))
+      if (!existsSync2(destination))
         throw error;
     }
     return replayArtifact(projectRoot, archiveId, manifestId);
@@ -9520,7 +9585,7 @@ var init_project_image = __esm(() => {
 // source/archive-storage.ts
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID as randomUUID4 } from "node:crypto";
-import { mkdirSync as mkdirSync2 } from "node:fs";
+import { mkdirSync as mkdirSync3 } from "node:fs";
 import { dirname, isAbsolute as isAbsolute3, join as join3 } from "node:path";
 function enableWriteAheadLogging(database) {
   let deadline = performance.now() + busyTimeoutMs, wait = new Int32Array(new SharedArrayBuffer(4));
@@ -9548,7 +9613,7 @@ function archiveFilename(dataDirectory, archiveId) {
 }
 function openArchiveDatabase(dataDirectory, archiveId) {
   let filename = archiveFilename(dataDirectory, archiveId);
-  mkdirSync2(dirname(filename), { recursive: !0, mode: 448 });
+  mkdirSync3(dirname(filename), { recursive: !0, mode: 448 });
   let database = new Database(filename);
   try {
     database.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;`);
@@ -10352,7 +10417,7 @@ async function runCapture(args) {
     for (let [projectRoot, { events, dropped }] of projects) {
       let __stack = [];
       try {
-        let identity = resolveProject(projectRoot);
+        let identity = resolveProject(projectRoot, dataDirectory);
         const database = __using(__stack, openArchiveDatabase(dataDirectory, identity.archiveId), 0);
         writeCapture(database, identity, events, dropped);
       } catch (_catch) {
@@ -23520,7 +23585,7 @@ var init_plugin = __esm(() => {
   plugin_default = {
     name: "historian",
     displayName: "Historian",
-    version: "0.1.4",
+    version: "0.1.5",
     description: "Build a local history of project decisions and their evidence, then review how you work in Claude Code.",
     author: { name: "Lost Gradient" },
     license: "MIT",
@@ -23637,7 +23702,7 @@ function toolError(code) {
   return { content: [{ type: "text", text: code }], structuredContent: { code }, isError: !0 };
 }
 async function serveHistorian(dataDirectory, codex) {
-  let claudeProjectDirectory = codex ? void 0 : string2().min(1).parse(process.env.CLAUDE_PROJECT_DIR), projectIdentity = claudeProjectDirectory ? resolveProject(claudeProjectDirectory) : void 0, boundTurn;
+  let claudeProjectDirectory = codex ? void 0 : string2().min(1).parse(process.env.CLAUDE_PROJECT_DIR), projectIdentity = claudeProjectDirectory ? resolveProject(claudeProjectDirectory, dataDirectory) : void 0, boundTurn;
   function codexContext(metadata) {
     let parsed = codexModelMetadata.safeParse(metadata).data;
     if (!parsed || !boundTurn)
@@ -23657,7 +23722,7 @@ async function serveHistorian(dataDirectory, codex) {
   function getProject() {
     if (!projectIdentity)
       throw new ArchiveError("historian_context_unavailable");
-    let current = resolveProject(claudeProjectDirectory ?? projectIdentity.projectRoot);
+    let current = resolveProject(claudeProjectDirectory ?? projectIdentity.projectRoot, dataDirectory);
     if (current.archiveId !== projectIdentity.archiveId || current.projectRoot !== projectIdentity.projectRoot || current.worktreeRoot !== projectIdentity.worktreeRoot)
       throw new ArchiveError("historian_context_unavailable");
     return current;
@@ -23698,7 +23763,7 @@ async function serveHistorian(dataDirectory, codex) {
         let projectDirectory = realpathSync5(cwd);
         if (projectIdentity && projectDirectory !== projectIdentity.projectRoot)
           return toolError("historian_context_unavailable");
-        let identity = resolveProject(projectDirectory);
+        let identity = resolveProject(projectDirectory, dataDirectory);
         if (projectIdentity && (projectIdentity.archiveId !== identity.archiveId || projectIdentity.worktreeRoot !== identity.worktreeRoot))
           return toolError("historian_context_unavailable");
         return projectIdentity = identity, boundTurn = { threadId: session_id, turnId: turn_id }, { content: [{ type: "text", text: "{}" }] };
@@ -23823,7 +23888,7 @@ async function localCommand(dataDirectory, args) {
       hooks: [handler]
     }]])) };
   }
-  let input = argument === void 0 ? {} : JSON.parse(argument), identity = resolveProject(process.cwd()), archive = openArchive(dataDirectory, identity);
+  let input = argument === void 0 ? {} : JSON.parse(argument), identity = resolveProject(process.cwd(), dataDirectory), archive = openArchive(dataDirectory, identity);
   function binding(tool) {
     return archive.bind({ projectRoot: identity.projectRoot, sessionId: "local-owner", toolUseId: randomUUID7(), operation: tool });
   }
@@ -23880,7 +23945,7 @@ else if (process.argv[2] === "capture") {
 } else if (process.argv[2] === "bind") {
   if (!captureEnabled("mod"))
     process.exit(1);
-  let context = bindingInput.parse(await readEnvelope(16384)), archive = openArchive(dataDirectory, resolveProject(context.projectRoot));
+  let context = bindingInput.parse(await readEnvelope(16384)), archive = openArchive(dataDirectory, resolveProject(context.projectRoot, dataDirectory));
   try {
     console.log(archive.bind(context));
   } finally {
@@ -23890,7 +23955,7 @@ else if (process.argv[2] === "capture") {
   if (!captureEnabled("mod"))
     console.log(JSON.stringify({ state: "idle" })), process.exit(0);
   try {
-    let input = object({ projectRoot: string2(), command: unknown() }).parse(await readEnvelope(524288)), archive = openArchive(dataDirectory, resolveProject(input.projectRoot));
+    let input = object({ projectRoot: string2(), command: unknown() }).parse(await readEnvelope(524288)), archive = openArchive(dataDirectory, resolveProject(input.projectRoot, dataDirectory));
     try {
       console.log(JSON.stringify(archive.synthesize(input.command)));
     } finally {
@@ -23908,7 +23973,7 @@ else if (process.argv[2] === "capture") {
       recordId: recordReference.optional(),
       archiveId: string2().optional(),
       process: processAction.optional()
-    }).parse(await readEnvelope(16384)), identity = resolveProject(input.projectRoot);
+    }).parse(await readEnvelope(16384)), identity = resolveProject(input.projectRoot, dataDirectory);
     if (input.archiveId && input.archiveId !== identity.archiveId || (input.process?.action === "experiment" || input.process?.action === "outcome") && !input.archiveId)
       throw new ArchiveError("historian_context_unavailable");
     let archive = openArchive(dataDirectory, identity);
@@ -23933,7 +23998,7 @@ else if (process.argv[2] === "manage") {
   let [command, confirmation] = process.argv.slice(3);
   if (command !== "status" && command !== "history" && command !== "decisions" && command !== "pause" && command !== "resume" && command !== "purge" && command !== "configure" && command !== "correct" && command !== "authorize-synthesis")
     throw Error("Expected status, history, decisions, pause, resume, configure <json>, correct <record-id>, authorize-synthesis <requests>, or purge <archive-id>");
-  let archive = openArchive(dataDirectory, resolveProject(process.cwd()));
+  let archive = openArchive(dataDirectory, resolveProject(process.cwd(), dataDirectory));
   try {
     if (command === "pause" || command === "resume")
       archive.setPaused(command === "pause");
