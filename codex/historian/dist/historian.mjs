@@ -38,6 +38,7 @@ var __esm = (fn, res, err) => () => {
     throw err[0];
   return res;
 };
+var __promiseAll = (args) => Promise.all(args);
 var __require = /* @__PURE__ */ createRequire(import.meta.url), __dispose = Symbol.dispose || /* @__PURE__ */ Symbol.for("Symbol.dispose"), __asyncDispose = Symbol.asyncDispose || /* @__PURE__ */ Symbol.for("Symbol.asyncDispose"), __using = (stack, value, async) => {
   if (value != null) {
     if (typeof value !== "object" && typeof value !== "function")
@@ -23484,7 +23485,7 @@ var init_plugin = __esm(() => {
   plugin_default = {
     name: "historian",
     displayName: "Historian",
-    version: "0.1.1",
+    version: "0.1.2",
     description: "Build a local history of project decisions and their evidence, then review how you work in Claude Code.",
     author: { name: "Lost Gradient" },
     license: "MIT",
@@ -23496,6 +23497,102 @@ var init_plugin = __esm(() => {
       }
     }
   };
+});
+
+// source/codex-timeline.ts
+import { randomUUID as randomUUID8 } from "node:crypto";
+import { readFileSync as readFileSync3 } from "node:fs";
+function result(text, metadata) {
+  return { content: [{ type: "text", text }], ...metadata ? { _meta: metadata } : {} };
+}
+function failure2(error) {
+  return { ...result(error instanceof ArchiveError ? error.message : "historian_timeline_unavailable"), isError: !0 };
+}
+function registerCodexTimeline(server, dataDirectory, getProject, hasTurn) {
+  let panels = /* @__PURE__ */ new Map;
+  server.registerResource("Historian timeline", uri, {}, () => ({
+    contents: [{
+      uri,
+      mimeType: "text/html;profile=mcp-app",
+      text: readFileSync3("dist/timeline.html", "utf8"),
+      _meta: {
+        ui: { csp: { connectDomains: [], resourceDomains: [] } },
+        "openai/ui": { availableDisplayModes: ["inline", "fullscreen"], preferredDisplayMode: "inline" }
+      }
+    }]
+  })), server.registerTool("open_historian_timeline", {
+    title: "Open Historian timeline",
+    description: "Open recent entries and their linked evidence from the current project’s local Historian archive.",
+    inputSchema: {},
+    annotations,
+    _meta: { ui: { resourceUri: uri }, "openai/ui": { preferredModelDisplayMode: "inline" } }
+  }, (_arguments, extra) => {
+    if (!hasTurn(extra._meta))
+      return failure2(new ArchiveError("historian_context_unavailable"));
+    try {
+      let __stack = [];
+      try {
+        const archive = __using(__stack, openTimelineArchive(dataDirectory, getProject()), 0);
+        let data = archive.pane(filters, !1);
+        if (!("entries" in data) || !data.entries)
+          return failure2(void 0);
+        let panel = randomUUID8();
+        panels.set(panel, new Set(data.entries.map((entry) => entry.id)));
+        if (panels.size > panelLimit) {
+          let oldest = panels.keys().next();
+          if (!oldest.done)
+            panels.delete(oldest.value);
+        }
+        return result("Historian timeline opened with " + data.entries.length + " recent entries.", { panel, entries: data.entries });
+      } catch (_catch) {
+        var _err = _catch, _hasErr = 1;
+      } finally {
+        __callDispose(__stack, _err, _hasErr);
+      }
+    } catch (error) {
+      return failure2(error);
+    }
+  }), server.registerTool("read_timeline_evidence", {
+    title: "Read timeline evidence",
+    description: "Read an archived record or linked evidence accessible to this Historian panel.",
+    inputSchema: { panel: uuid2(), id: recordReference },
+    annotations,
+    _meta: { ui: { visibility: ["app"] } }
+  }, ({ panel, id }) => {
+    let records = panels.get(panel);
+    if (!records?.has(id))
+      return failure2(new ArchiveError("historian_reference_unavailable"));
+    try {
+      let __stack = [];
+      try {
+        const archive = __using(__stack, openTimelineArchive(dataDirectory, getProject()), 0);
+        let data = archive.pane(filters, !1, id);
+        if (!("record" in data) || !data.record)
+          return failure2(void 0);
+        for (let reference of data.record.references)
+          records.add(reference.id);
+        return result("Source evidence loaded.", { record: data.record });
+      } catch (_catch) {
+        var _err = _catch, _hasErr = 1;
+      } finally {
+        __callDispose(__stack, _err, _hasErr);
+      }
+    } catch (error) {
+      return failure2(error);
+    }
+  });
+}
+function openTimelineArchive(dataDirectory, identity) {
+  let archive = openArchive(dataDirectory, identity);
+  return Object.assign(archive, { [Symbol.dispose]: archive.close });
+}
+var uri = "ui://historian/timeline.html", filters, annotations, panelLimit = 12;
+var init_codex_timeline = __esm(async () => {
+  init_zod();
+  init_history_lookup();
+  init_project_identity();
+  await init_archive();
+  filters = { limit: 20, offset: 0 }, annotations = { readOnlyHint: !0, openWorldHint: !1 };
 });
 
 // source/mcp.ts
@@ -23522,16 +23619,21 @@ async function serveHistorian(dataDirectory, codex) {
       }
     return { sessionId: "codex:" + thread_id, turnId: turn_id, toolUseId: parsed.callId };
   }
+  function getProject() {
+    if (!projectIdentity)
+      throw new ArchiveError("historian_context_unavailable");
+    let current = resolveProject(claudeProjectDirectory ?? projectIdentity.projectRoot);
+    if (current.archiveId !== projectIdentity.archiveId || current.projectRoot !== projectIdentity.projectRoot || current.worktreeRoot !== projectIdentity.worktreeRoot)
+      throw new ArchiveError("historian_context_unavailable");
+    return current;
+  }
   let server = new McpServer({ name: plugin_default.name, version: plugin_default.version });
   function invoke(tool, binding, input, metadata) {
     try {
       let context = codex ? codexContext(metadata) : void 0;
-      if (!projectIdentity || (codex ? !context : !binding))
+      if (codex ? !context : !binding)
         throw new ArchiveError("historian_context_unavailable");
-      let current = resolveProject(claudeProjectDirectory ?? projectIdentity.projectRoot);
-      if (current.archiveId !== projectIdentity.archiveId || current.projectRoot !== projectIdentity.projectRoot || current.worktreeRoot !== projectIdentity.worktreeRoot)
-        throw new ArchiveError("historian_context_unavailable");
-      let archive = openArchive(dataDirectory, current);
+      let current = getProject(), archive = openArchive(dataDirectory, current);
       try {
         let token = context ? archive.bind({ ...context, projectRoot: current.projectRoot, operation: tool }) : binding;
         if (!token)
@@ -23548,7 +23650,7 @@ async function serveHistorian(dataDirectory, codex) {
   }
   let binding = string2().uuid().optional().describe("Injected by the Historian Mod"), writeBinding = codex ? {} : { historianBinding: binding }, writeAnnotations = { readOnlyHint: !1, destructiveHint: !1, openWorldHint: !1 };
   if (codex)
-    server.registerTool("bind_codex_turn", {
+    registerCodexTimeline(server, dataDirectory, getProject, (metadata) => Boolean(codexContext(metadata))), server.registerTool("bind_codex_turn", {
       description: "Internal Codex lifecycle hook. Requires host hook metadata.",
       inputSchema: codexHookInput.shape
     }, ({ cwd, session_id, turn_id }, extra) => {
@@ -23633,7 +23735,10 @@ var init_mcp2 = __esm(async () => {
   init_process_review();
   init_project_image();
   init_project_identity();
-  await init_archive();
+  await __promiseAll([
+    init_archive(),
+    init_codex_timeline()
+  ]);
   identifier3 = string2().min(1).max(128).regex(/^\S+$/), codexHookInput = object({ cwd: string2().min(1).max(4096), session_id: identifier3, turn_id: identifier3 }), codexHookMetadata = object({
     threadId: identifier3,
     "x-codex-turn-metadata": never().optional()
@@ -23656,7 +23761,7 @@ init_process_review();
 init_project_identity();
 init_fallback_capture();
 await init_archive();
-import { randomUUID as randomUUID8 } from "node:crypto";
+import { randomUUID as randomUUID9 } from "node:crypto";
 import { homedir as homedir3 } from "node:os";
 import { join as join7 } from "node:path";
 
@@ -23809,7 +23914,7 @@ else if (process.argv[2] === "manage") {
       }));
       if (!target.success || !entry.success)
         throw new ArchiveError("historian_invalid_correction");
-      let { text, ...metadata } = entry.data, binding = archive.bind({ projectRoot: process.cwd(), sessionId: "local-owner", toolUseId: randomUUID8(), operation: "record_note" });
+      let { text, ...metadata } = entry.data, binding = archive.bind({ projectRoot: process.cwd(), sessionId: "local-owner", toolUseId: randomUUID9(), operation: "record_note" });
       console.log(JSON.stringify(archive.record("record_note", binding, text, { actor: "user", metadata: { ...metadata, kind: "correction", amends: target.data } })));
     } else
       console.log(JSON.stringify(command === "history" ? archive.history() : command === "decisions" ? archive.decisions() : archive.status(), null, 2));
