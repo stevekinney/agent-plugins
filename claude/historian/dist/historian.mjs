@@ -5347,6 +5347,47 @@ function evidencePath(root, value) {
     return;
   return path;
 }
+function shellTool(command) {
+  if (/^git\s+(?:status|diff|log|show|add|commit|switch|checkout|merge|rebase)\b/.test(command))
+    return "git";
+  if (/^(?:(?:bun|npm|pnpm|yarn)\s+(?:(?:run\s+)?test|run\s+check)(?::[\w.-]+)?(?=$|[\s;&|<>])|pytest\b|vitest\b|cargo\s+test\b|go\s+test\b)/.test(command))
+    return "test";
+  if (/^(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?build|cargo\s+build|tsc|make)\b/.test(command))
+    return "build";
+}
+function shellEvidence(value, projectRoot, homeDirectory) {
+  let command = value.trim(), setup = /^cd[ \t]+(?:--[ \t]+)?(?:'([^'\r\n]+)'|"([^"$\x60\\\r\n]+)"|((?:~\/)?[^\s;&|<>()$*?[\]{}~\\'"\x60]+))[ \t]*&&[ \t]*/.exec(command);
+  if (setup) {
+    let directory = (setup[1] ?? setup[2] ?? setup[3] ?? "").replace(/\/+$/, "") || "/";
+    if (setup[3]?.startsWith("~/")) {
+      if (!homeDirectory?.startsWith("/"))
+        return;
+      directory = homeDirectory.replace(/\/+$/, "") + directory.slice(1);
+    }
+    if (directory !== "." && directory !== projectRoot && (!(directory.startsWith("/") || directory.startsWith("./")) || !evidencePath(projectRoot, directory)))
+      return;
+    command = command.slice(setup[0].length);
+  }
+  let unquoted = command.replace(/\\[^\r\n]|'[^']*'|"(?:\\.|[^"\\])*"|\d*>&\d+/g, (match) => " ".repeat(match.length)), opaque = /[(){}\r\n\x60'"#]|<</.test(unquoted), compound = opaque || /[;&|]/.test(unquoted), tool = shellTool(command);
+  if (compound && !opaque) {
+    let tools = [tool];
+    for (let separator of unquoted.matchAll(/&&|\|\||[;&|]/g)) {
+      let rest = command.slice(separator.index + separator[0].length).trimStart();
+      if (/^cd(?:\s|$)/.test(rest))
+        return;
+      tools.push(shellTool(rest));
+    }
+    tool = tools.find((item) => item === "test" || item === "build") ?? tools.find(Boolean);
+  }
+  if (!tool)
+    return;
+  return { tool, compound, precededByDirectoryChange: Boolean(setup) };
+}
+function shellEvidenceOutcome(evidence, outcome) {
+  if (outcome === "denied")
+    return outcome;
+  return evidence?.compound || evidence?.precededByDirectoryChange && outcome === "error" ? "unknown" : outcome;
+}
 function isHistorianRequest(value) {
   return /^\s*(?:\/historian(?:\b|:)|<command-message>historian:)/i.test(value) || /\b(?:mcp__plugin_historian_|historian (?:history|retrospective|process retrospective|decision map|record_note|save_image|search_history|get_history|generate_artifact)|(?:retrospective|decision map) (?:with|using) historian)\b/i.test(value);
 }
@@ -10237,16 +10278,10 @@ function fallbackEvidence(host, input, now = Date.now()) {
     }
     case "PostToolUse":
     case "PostToolUseFailure": {
-      let name = event.tool_name, fields = toolInput.safeParse(event.tool_input).data, tool, path;
-      if (name === "Bash") {
-        let command = fields?.command?.trim() ?? "";
-        if (/^git\s+(?:status|diff|log|show|add|commit|switch|checkout|merge|rebase)\b/.test(command))
-          tool = "git";
-        else if (/^(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?test|pytest|vitest|cargo\s+test|go\s+test)\b/.test(command))
-          tool = "test";
-        else if (/^(?:(?:bun|npm|pnpm|yarn)\s+(?:run\s+)?build|cargo\s+build|tsc|make)\b/.test(command))
-          tool = "build";
-      } else if (name === "apply_patch" && host === "codex")
+      let name = event.tool_name, fields = toolInput.safeParse(event.tool_input).data, tool, path, shell = name === "Bash" ? shellEvidence(fields?.command ?? "", event.cwd, process.env.HOME) : void 0;
+      if (name === "Bash")
+        tool = shell?.tool;
+      else if (name === "apply_patch" && host === "codex")
         tool = "Edit";
       else if (name === "Edit" || name === "Write" || name === "NotebookEdit") {
         let candidate = fields?.file_path ?? fields?.notebook_path;
@@ -10256,7 +10291,7 @@ function fallbackEvidence(host, input, now = Date.now()) {
       }
       if (!tool)
         return;
-      let result = toolResult.safeParse(event.tool_response).data, patchExit = name === "apply_patch" && typeof event.tool_response === "string" ? patchResultHeader.exec(event.tool_response)?.[1] : void 0, executionExit = host === "codex" && name === "Bash" && event.transcript_path && event.turn_id && event.tool_use_id ? codexExecutionExit(event.transcript_path, event.session_id, event.turn_id, event.tool_use_id) : void 0, exitCode = result?.exit_code ?? executionExit ?? (patchExit === void 0 ? void 0 : int32().safeParse(Number(patchExit)).data), outcome = event.hook_event_name === "PostToolUseFailure" || result?.is_error === !0 || exitCode !== void 0 && exitCode !== 0 ? "error" : host === "classic" || exitCode === 0 || result?.is_error === !1 ? "success" : "unknown";
+      let result = toolResult.safeParse(event.tool_response).data, patchExit = name === "apply_patch" && typeof event.tool_response === "string" ? patchResultHeader.exec(event.tool_response)?.[1] : void 0, executionExit = host === "codex" && name === "Bash" && event.transcript_path && event.turn_id && event.tool_use_id ? codexExecutionExit(event.transcript_path, event.session_id, event.turn_id, event.tool_use_id) : void 0, exitCode = result?.exit_code ?? executionExit ?? (patchExit === void 0 ? void 0 : int32().safeParse(Number(patchExit)).data), shellOutcome = event.hook_event_name === "PostToolUseFailure" || result?.is_error === !0 || exitCode !== void 0 && exitCode !== 0 ? "error" : host === "classic" || exitCode === 0 || result?.is_error === !1 ? "success" : "unknown", outcome = shellEvidenceOutcome(shell, shellOutcome);
       return incomingEvidence.parse({
         ...context,
         kind: "tool.call",
@@ -10265,7 +10300,7 @@ function fallbackEvidence(host, input, now = Date.now()) {
         tool,
         path,
         outcome,
-        exitCode: host === "codex" && name === "Bash" ? exitCode : void 0
+        exitCode: host === "codex" && shell && outcome !== "unknown" ? exitCode : void 0
       });
     }
   }
@@ -23485,7 +23520,7 @@ var init_plugin = __esm(() => {
   plugin_default = {
     name: "historian",
     displayName: "Historian",
-    version: "0.1.3",
+    version: "0.1.4",
     description: "Build a local history of project decisions and their evidence, then review how you work in Claude Code.",
     author: { name: "Lost Gradient" },
     license: "MIT",
