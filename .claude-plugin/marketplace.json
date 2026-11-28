@@ -1,6 +1,6 @@
 {
   "name": "lostgradient",
-  "description": "Lost Gradient plugins for local project history.",
+  "description": "Lost Gradient plugins for software delivery and project history.",
   "owner": {
     "name": "Lost Gradient"
   },
@@ -9,6 +9,11 @@
       "name": "historian",
       "source": "./claude/historian",
       "description": "Browse local project history and decision evidence."
+    },
+    {
+      "name": "peanut-gallery",
+      "description": "Plan, deliver and review software with evidence at each handoff.",
+      "source": "./plugins/peanut-gallery"
     }
   ]
 }
