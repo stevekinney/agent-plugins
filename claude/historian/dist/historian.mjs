@@ -5404,13 +5404,13 @@ function projectExcerpt(value, excludedPaths, limit) {
   }
   return excerpt(value, limit);
 }
-var identifier, count, context, captureMode, captureKind, act, usage, outcomes, tool, incomingEvidence, captureLoss, captureEnvelope, captureBatch, observationText = `
+var identifier, count, context, captureMode, captureKind, act, usage, usageLabel, usageAttribution, outcomes, tool, incomingEvidence, captureLoss, captureEnvelope, captureBatch, observationText = `
   coalesce(note, json_extract(result, '$.text'),
     CASE WHEN json_extract(result, '$.kind') = 'tool.call'
       THEN json_extract(result, '$.tool') || ' · ' || coalesce(json_extract(result, '$.outcome'), 'unknown') ||
         coalesce(' (' || json_extract(result, '$.path') || ')', '')
     END)
-`, databaseEvidence, capturedReceiptSchema, captureSettings, defaultCaptureSettings;
+`, databaseEvidence, capturedReceiptSchema, captureSettings, legacyCaptureDefaults, captureSettingsAction;
 var init_capture_record = __esm(() => {
   init_zod();
   init_capture_policy();
@@ -5421,10 +5421,16 @@ var init_capture_record = __esm(() => {
     "session.stop",
     "turn.start",
     "turn.complete",
+    "usage.sample",
     "session.append",
     "tool.call",
     "agent.spawn"
-  ]), act = _enum(["user", "model", "agent", "tool", "host", "unknown"]), usage = object({ input: count, output: count, cacheRead: count, cacheWrite: count }), outcomes = _enum([
+  ]), act = _enum(["user", "model", "agent", "tool", "host", "unknown"]), usage = object({ input: count, output: count, cacheRead: count, cacheWrite: count }), usageLabel = string2().regex(/^[\w.:-]{1,128}$/), usageAttribution = {
+    model: usageLabel.optional(),
+    effort: usageLabel.optional(),
+    provider: usageLabel.optional(),
+    parentSessionId: usageLabel.optional()
+  }, outcomes = _enum([
     "missing_start",
     "startup",
     "resume",
@@ -5465,7 +5471,8 @@ var init_capture_record = __esm(() => {
     exitCode: int32().optional(),
     durationMs: number2().finite().nonnegative().optional(),
     relatedAgentId: identifier.optional(),
-    usage: usage.optional()
+    usage: usage.optional(),
+    ...usageAttribution
   }).transform((event) => ({
     ...event,
     text: event.text && excerpt(event.text) || void 0,
@@ -5493,6 +5500,7 @@ var init_capture_record = __esm(() => {
     relatedAgentId: identifier.optional(),
     exitCode: int32().optional(),
     usage: usage.optional(),
+    ...usageAttribution,
     captureMode: captureMode.optional()
   }), capturedReceiptSchema = databaseEvidence.extend({
     id: identifier,
@@ -5511,7 +5519,11 @@ var init_capture_record = __esm(() => {
     excerptBytes: number2().int().min(0).max(maximumExcerptBytes).optional(),
     excludedPaths: array(string2().max(256).refine((path) => evidencePath("/", path) === path)).max(32).optional(),
     automaticRequestsPerDay: number2().int().min(0).max(1000).optional()
-  }), defaultCaptureSettings = { excerptBytes: maximumExcerptBytes, excludedPaths: [], automaticRequestsPerDay: 20 };
+  }), legacyCaptureDefaults = { excerptBytes: maximumExcerptBytes, excludedPaths: [], automaticRequestsPerDay: 20 }, captureSettingsAction = discriminatedUnion("action", [
+    strictObject({ action: literal("read") }),
+    strictObject({ action: literal("configure"), policy: captureSettings }),
+    strictObject({ action: literal("pause"), paused: boolean2() })
+  ]);
 });
 
 // source/project-identity.ts
@@ -6317,14 +6329,17 @@ ${omissions ? `<section><h2>Omissions</h2><ul>${omissions}</ul></section>` : ""}
 `, "index.html": reader, "history.json": JSON.stringify(data, null, 2) + `
 ` };
 }
-function exportRoot(projectRoot) {
-  let path = join2(projectRoot, "historian-exports");
-  if (mkdirSync2(path, { recursive: !0 }), realpathSync2(path) !== path || !lstatSync(path).isDirectory())
+function exportRoot(archiveDirectory) {
+  let path = join2(archiveDirectory, "exports");
+  if (mkdirSync2(path, { recursive: !0, mode: 448 }), realpathSync2(path) !== path || !lstatSync(path).isDirectory())
     throw new ArchiveError("historian_export_path_unavailable");
   return path;
 }
-function replayArtifact(projectRoot, archiveId, id) {
-  let destination = join2(exportRoot(projectRoot), id);
+function replayArtifact(archiveDirectory, archiveId, id) {
+  return readArtifact(join2(archiveDirectory, "exports"), archiveId, id);
+}
+function readArtifact(root, archiveId, id) {
+  let destination = join2(root, id);
   try {
     if (realpathSync2(destination) !== destination || !lstatSync(destination).isDirectory())
       throw Error();
@@ -6344,7 +6359,7 @@ function replayArtifact(projectRoot, archiveId, id) {
     throw new ArchiveError("historian_snapshot_unavailable");
   }
 }
-function writeArtifact(projectRoot, archiveId, snapshot) {
+function writeArtifact(archiveDirectory, archiveId, snapshot) {
   let contents = new Map(Object.entries(render(snapshot.data)));
   for (let file of snapshot.files)
     contents.set(file.name, file.bytes);
@@ -6357,9 +6372,9 @@ function writeArtifact(projectRoot, archiveId, snapshot) {
     highWater: Math.max(0, ...snapshot.data.entries.map((entry) => entry.at)),
     omissions: snapshot.data.omissions,
     files: Object.fromEntries([...contents].map(([name, bytes]) => [name, sha(bytes)]))
-  }, manifestId = sha(JSON.stringify(body)), root = exportRoot(projectRoot), destination = join2(root, manifestId);
+  }, manifestId = sha(JSON.stringify(body)), root = exportRoot(archiveDirectory), destination = join2(root, manifestId);
   if (existsSync2(destination))
-    return replayArtifact(projectRoot, archiveId, manifestId);
+    return replayArtifact(archiveDirectory, archiveId, manifestId);
   let stage = join2(root, ".staging-" + randomUUID2());
   mkdirSync2(stage, { mode: 448 });
   try {
@@ -6375,7 +6390,7 @@ function writeArtifact(projectRoot, archiveId, snapshot) {
       if (!existsSync2(destination))
         throw error;
     }
-    return replayArtifact(projectRoot, archiveId, manifestId);
+    return replayArtifact(archiveDirectory, archiveId, manifestId);
   } finally {
     rmSync(stage, { recursive: !0, force: !0 });
   }
@@ -6685,6 +6700,134 @@ var init_synthesis = __esm(() => {
     leaseInput.extend({ action: literal("finish"), text: string2().max(65536), usage: synthesisUsage.optional() }),
     leaseInput.extend({ action: literal("fail"), reason: _enum(["classifier_failed", "completion_failed"]) })
   ]);
+});
+
+// source/usage-report.ts
+function pricing(model, tokens, host, provider) {
+  let { input, cacheRead, cacheWrite } = tokens, prompt = input + cacheRead + cacheWrite, anthropic = "https://platform.claude.com/docs/en/about-claude/pricing", openai = "https://developers.openai.com/api/docs/pricing", rates;
+  if (host === "claude" && cacheWrite === 0 && model === "claude-sonnet-5-5")
+    rates = { input: 2, cacheRead: 0.1, cacheWrite: 0, output: 10, source: "https://platform.claude.com/docs/en/about-claude/pricing" };
+  else if (host === "claude" && cacheWrite === 0 && model === "claude-haiku-5-5" && prompt <= 1e5)
+    rates = { input: 0.1, cacheRead: 0.01, cacheWrite: 0, output: 0.5, source: "https://platform.claude.com/docs/en/about-claude/pricing" };
+  else if (host === "codex" && provider === "openai" && prompt <= 1e5) {
+    if (model === "gpt-6-luna")
+      rates = { input: 0.1, cacheRead: 0.01, cacheWrite: 0.125, output: 0.5, source: "https://developers.openai.com/api/docs/pricing" };
+    if (model === "gpt-6-sol")
+      rates = { input: 2, cacheRead: 0.2, cacheWrite: 2.5, output: 10, source: "https://developers.openai.com/api/docs/pricing" };
+  }
+  if (!rates)
+    return null;
+  let { source, ...perMillionTokens } = rates;
+  return {
+    usd: tokenFields.reduce((sum, key) => sum + tokens[key] * perMillionTokens[key], 0) / 1e6,
+    source,
+    asOf: "2026-11-30",
+    basis: "Direct API standard published rates",
+    perMillionTokens
+  };
+}
+function usageReport(database, archiveId, input) {
+  if (input.from >= input.to)
+    throw new ArchiveError("historian_invalid_usage_window");
+  let rows = database.query(`
+    WITH RECURSIVE
+    edges(child, parent) AS (
+      SELECT DISTINCT session_id, json_extract(result, '$.parentSessionId') FROM observations
+      WHERE json_extract(result, '$.kind') = 'usage.sample' AND json_extract(result, '$.parentSessionId') IS NOT NULL
+    ),
+    family(session) AS (SELECT ?1 UNION SELECT child FROM edges JOIN family ON parent = session)
+    SELECT session_id AS session, json_extract(result, '$.agentId') AS agent,
+      json_extract(result, '$.relatedAgentId') AS relatedAgent,
+      json_extract(result, '$.parentSessionId') AS parentSession,
+      json_extract(result, '$.turnId') AS turn, json_extract(result, '$.model') AS model,
+      json_extract(result, '$.effort') AS effort, json_extract(result, '$.provider') AS provider,
+      json_extract(result, '$.kind') AS kind, json_extract(result, '$.captureMode') AS mode,
+      json_extract(result, '$.observedAt') AS at, json_extract(result, '$.usage') AS usage
+    FROM observations JOIN family ON session_id = family.session
+    WHERE json_extract(result, '$.kind') IN ('session.start', 'agent.spawn', 'turn.start', 'turn.complete', 'usage.sample')
+    ORDER BY recorded_at, rowid LIMIT ?2
+  `).all(input.session, maximumRows + 1), parentAgents = new Map(rows.flatMap((row) => row.kind === "agent.spawn" && row.relatedAgent ? [[JSON.stringify([row.session, row.relatedAgent]), { agent: row.agent }]] : [])), totals = empty(), observedTurns = /* @__PURE__ */ new Set, meteredTurns = /* @__PURE__ */ new Set, gaps = /* @__PURE__ */ new Set;
+  if (!rows.some((row) => row.session === input.session))
+    gaps.add("root_session_not_captured");
+  if (rows.length > maximumRows)
+    gaps.add("report_row_limit");
+  let groups = /* @__PURE__ */ new Map;
+  for (let row of rows.slice(0, maximumRows)) {
+    if (row.at < input.from || row.at >= input.to)
+      continue;
+    let turn = JSON.stringify([row.session, row.agent, row.turn]);
+    if (row.turn && (row.kind === "turn.start" || row.kind === "turn.complete"))
+      observedTurns.add(turn);
+    let tokens = row.usage && usage2.safeParse(JSON.parse(row.usage)).data;
+    if (!tokens || row.kind !== "turn.complete" && row.kind !== "usage.sample")
+      continue;
+    if (row.turn)
+      meteredTurns.add(turn);
+    let host = row.mode === "codex" || row.session.startsWith("codex:") ? "codex" : "claude", parent = row.agent ? parentAgents.get(JSON.stringify([row.session, row.agent])) : void 0;
+    if (row.agent && !parent)
+      gaps.add("parent_agent_unavailable");
+    if (!row.model)
+      gaps.add("model_unavailable_or_mixed");
+    if (!row.effort)
+      gaps.add("effort_unavailable");
+    if (row.kind === "turn.complete")
+      gaps.add("claude_turn_totals_attributed_at_completion");
+    if (host === "codex")
+      gaps.add("codex_counters_include_only_verified_hook_samples");
+    let key = JSON.stringify([row.session, row.agent, row.model, row.effort, row.provider]), group = groups.get(key) ?? {
+      host,
+      session: row.session,
+      parentSession: row.parentSession,
+      agent: row.agent,
+      parentAgent: parent?.agent ?? null,
+      model: row.model,
+      effort: row.effort,
+      provider: row.provider,
+      observations: 0,
+      tokens: empty(),
+      estimatedUsd: 0,
+      unpricedObservations: 0,
+      pricing: null
+    };
+    for (let field of tokenFields)
+      group.tokens[field] += tokens[field], totals[field] += tokens[field];
+    let estimate = pricing(row.model, tokens, host, row.provider);
+    if (estimate) {
+      group.estimatedUsd += estimate.usd;
+      let { usd: _usd, ...provenance } = estimate;
+      group.pricing = provenance;
+    } else
+      group.unpricedObservations++;
+    group.observations++, groups.set(key, group);
+  }
+  let unmeteredTurns = [...observedTurns].filter((turn) => !meteredTurns.has(turn)).length;
+  if (unmeteredTurns)
+    gaps.add("turns_without_usage");
+  if (!groups.size)
+    gaps.add("no_usage_in_window");
+  if ([...groups.values()].some((group) => group.unpricedObservations))
+    gaps.add("some_usage_unpriced");
+  return gaps.add("sessions_without_archive_receipts_and_background_synthesis_are_outside_coverage"), {
+    schemaVersion: 1,
+    archiveId,
+    window: input,
+    totals,
+    groups: [...groups.values()].map((group) => ({
+      ...group,
+      estimatedUsd: group.pricing ? group.estimatedUsd : null
+    })),
+    coverage: { unmeteredTurns, gaps: [...gaps] }
+  };
+}
+var usageInput, empty = () => ({ input: 0, cacheRead: 0, cacheWrite: 0, output: 0 }), tokenFields, count2, usage2, maximumRows = 1e4;
+var init_usage_report = __esm(() => {
+  init_zod();
+  init_project_identity();
+  usageInput = object({
+    session: string2().regex(/^[\w.:-]{1,128}$/).describe("Archived root session ID, including the codex: prefix for Codex."),
+    from: number2().int().nonnegative().describe("Inclusive start in epoch milliseconds."),
+    to: number2().int().positive().describe("Exclusive end in epoch milliseconds.")
+  }), tokenFields = ["input", "cacheRead", "cacheWrite", "output"], count2 = number2().int().nonnegative(), usage2 = object({ input: count2, cacheRead: count2, cacheWrite: count2, output: count2 });
 });
 
 // node_modules/pngjs/lib/chunkstream.js
@@ -9634,7 +9777,8 @@ function openArchiveDatabase(dataDirectory, archiveId) {
         CREATE TABLE IF NOT EXISTS capture_settings (
           id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL
         );
-        INSERT OR IGNORE INTO capture_settings VALUES (1, '{}');
+        -- Persist the new archive's opt-in policy so old settings can retain their effective allowance.
+        INSERT OR IGNORE INTO capture_settings VALUES (1, '{"automaticRequestsPerDay":0}');
         CREATE TABLE IF NOT EXISTS capture_health (
           id INTEGER PRIMARY KEY CHECK (id = 1), lost INTEGER NOT NULL DEFAULT 0,
           last_failure_at INTEGER
@@ -9685,7 +9829,7 @@ function openArchiveDatabase(dataDirectory, archiveId) {
 }
 function readCaptureSettings(database) {
   let row = database.query("SELECT value FROM capture_settings WHERE id = 1").get();
-  return { ...defaultCaptureSettings, ...captureSettings.parse(JSON.parse(row?.value ?? "{}")) };
+  return { ...legacyCaptureDefaults, ...captureSettings.parse(JSON.parse(row?.value ?? "{}")) };
 }
 function writeCapture(database, identity, events, dropped = 0, now = Date.now(), losses = []) {
   return database.transaction(() => {
@@ -9738,8 +9882,8 @@ var init_archive_storage = __esm(async () => {
   init_capture_record();
   Database = class Database {
     connection;
-    constructor(filename) {
-      this.connection = bunDatabase ? new bunDatabase(filename) : new DatabaseSync(filename);
+    constructor(filename, readOnly = !1) {
+      this.connection = bunDatabase ? new bunDatabase(filename, { readonly: readOnly }) : new DatabaseSync(filename, { readOnly });
     }
     exec(sql) {
       this.connection.exec(sql);
@@ -9937,6 +10081,8 @@ var init_process_review = __esm(() => {
 
 // source/archive.ts
 import { createHash as createHash6, randomUUID as randomUUID5 } from "node:crypto";
+import { dirname as dirname2, join as join4 } from "node:path";
+import { existsSync as existsSync3, realpathSync as realpathSync4 } from "node:fs";
 function openArchive(dataDirectory, identity) {
   let database = openArchiveDatabase(dataDirectory, identity.archiveId);
   try {
@@ -10037,7 +10183,9 @@ function openArchive(dataDirectory, identity) {
       return database.transaction(() => {
         if (!findBinding.get(token ?? "", identity.projectRoot, tool, Date.now()))
           throw new ArchiveError("historian_context_unavailable");
-        if (database.run("DELETE FROM bindings WHERE token = ?", [token ?? ""]), tool === "search_history")
+        if (database.run("DELETE FROM bindings WHERE token = ?", [token ?? ""]), tool === "get_usage")
+          return usageReport(database, identity.archiveId, usageInput.parse(input));
+        if (tool === "search_history")
           return searchHistory(database, historyFilters.parse(input));
         if (tool === "list_process_experiments")
           return listProcessExperiments(database, experimentHistoryInput.parse(input));
@@ -10068,11 +10216,17 @@ function openArchive(dataDirectory, identity) {
         return database.run("INSERT INTO process_reviews VALUES (?, ?, ?, ?, ?, ?)", [id, sessionId, toolUseId, Date.now(), JSON.stringify(review), hash]), { id };
       });
     },
-    pane(filters, decisionsOnly, recordId, process2) {
+    pane(filters, decisionsOnly, recordId, process2, policyAction) {
       if (process2?.action === "experiment" || process2?.action === "outcome")
         return database.transaction(() => (requireActive(), processLedger(database, process2, settings().excludedPaths)));
+      if (policyAction?.action === "configure")
+        this.configure(policyAction.policy);
+      if (policyAction?.action === "pause")
+        this.setPaused(policyAction.paused);
       return database.transaction(() => {
-        let { archiveId, paused, lost, pending, lastWrite, observations } = this.status(), coverage = { paused, lost: lost ?? 0, pending: pending ?? 0, lastWrite: lastWrite ?? null, observations: observations ?? 0 };
+        let { archiveId, paused, lost, pending, lastWrite, observations, capture } = this.status(), coverage = { paused, lost: lost ?? 0, pending: pending ?? 0, lastWrite: lastWrite ?? null, observations: observations ?? 0 };
+        if (policyAction)
+          return { archiveId, coverage, policy: capture };
         if (process2)
           return { archiveId, coverage, ...processLedger(database, process2, settings().excludedPaths) };
         if (recordId) {
@@ -10121,8 +10275,12 @@ function openArchive(dataDirectory, identity) {
           throw new ArchiveError("historian_context_unavailable");
         return database.run("DELETE FROM bindings WHERE token = ?", [token ?? ""]), selection.snapshot ? null : artifactSnapshot(database, selection);
       });
-      if (!snapshot && selection.snapshot)
-        return replayArtifact(identity.projectRoot, identity.archiveId, selection.snapshot);
+      if (!snapshot && selection.snapshot) {
+        let directory = realpathSync4(dirname2(archiveFilename(dataDirectory, identity.archiveId))), previous = join4(identity.projectRoot, "historian-exports");
+        if (!existsSync3(join4(directory, "exports", selection.snapshot)) && existsSync3(join4(previous, selection.snapshot)))
+          return readArtifact(previous, identity.archiveId, selection.snapshot);
+        return replayArtifact(directory, identity.archiveId, selection.snapshot);
+      }
       if (!snapshot)
         throw new ArchiveError("historian_snapshot_unavailable");
       if (selection.preview)
@@ -10132,7 +10290,7 @@ function openArchive(dataDirectory, identity) {
           images: snapshot.files.length,
           omissions: snapshot.data.omissions
         };
-      return writeArtifact(identity.projectRoot, identity.archiveId, snapshot);
+      return writeArtifact(realpathSync4(dirname2(archiveFilename(dataDirectory, identity.archiveId))), identity.archiveId, snapshot);
     },
     history() {
       return database.query("SELECT result, note FROM observations ORDER BY recorded_at, rowid").all().map((row) => ({
@@ -10214,13 +10372,14 @@ var init_archive = __esm(async () => {
   init_artifact_renderer();
   init_history_lookup();
   init_synthesis();
+  init_usage_report();
   init_zod();
   init_project_identity();
   init_project_image();
   init_capture_record();
   init_process_review();
   await init_archive_storage();
-  operation = _enum(["record_note", "save_image", "search_history", "get_history", "generate_artifact", "record_process_review", "list_process_experiments"]), bindingInput = object({
+  operation = _enum(["record_note", "save_image", "search_history", "get_history", "generate_artifact", "record_process_review", "list_process_experiments", "get_usage"]), bindingInput = object({
     projectRoot: string2().min(1),
     sessionId: string2().min(1).max(128),
     toolUseId: string2().min(1).max(128),
@@ -10270,15 +10429,15 @@ async function readEnvelope(limit) {
 }
 
 // source/codex-execution.ts
-import { closeSync as closeSync3, constants as constants3, fstatSync as fstatSync2, openSync as openSync3, readSync as readSync3, realpathSync as realpathSync4 } from "node:fs";
+import { closeSync as closeSync3, constants as constants3, fstatSync as fstatSync2, openSync as openSync3, readSync as readSync3, realpathSync as realpathSync5 } from "node:fs";
 import { homedir } from "node:os";
-import { basename as basename2, isAbsolute as isAbsolute4, join as join4, relative as relative2, sep as sep2 } from "node:path";
-function codexExecutionExit(path, threadId, turnId, callId, codexDirectory = process.env.CODEX_HOME ?? join4(homedir(), ".codex")) {
+import { basename as basename2, isAbsolute as isAbsolute4, join as join5, relative as relative2, sep as sep2 } from "node:path";
+function codexTranscript(path, threadId, codexDirectory = process.env.CODEX_HOME ?? join5(homedir(), ".codex")) {
   if (!isAbsolute4(path) || !basename2(path).startsWith("rollout-") || !basename2(path).endsWith("-" + threadId + ".jsonl"))
     return;
   let file;
   try {
-    let root = realpathSync4(join4(codexDirectory, "sessions")), candidate = realpathSync4(path), relativePath = relative2(root, candidate);
+    let root = realpathSync5(join5(codexDirectory, "sessions")), candidate = realpathSync5(path), relativePath = relative2(root, candidate);
     if (!relativePath || isAbsolute4(relativePath) || relativePath === ".." || relativePath.startsWith(".." + sep2))
       return;
     if (basename2(path) !== basename2(candidate))
@@ -10290,13 +10449,27 @@ function codexExecutionExit(path, threadId, turnId, callId, codexDirectory = pro
     let header = Buffer.alloc(Math.min(stat.size, headerBytes)), firstLineEnd = header.subarray(0, readSync3(file, header, 0, header.length, 0)).indexOf(10);
     if (firstLineEnd < 0)
       return;
-    if (sessionMetadata.safeParse(JSON.parse(header.toString("utf8", 0, firstLineEnd))).data?.payload.id !== threadId)
+    let first = JSON.parse(header.toString("utf8", 0, firstLineEnd));
+    if (sessionMetadata.safeParse(first).data?.payload.id !== threadId)
       return;
     let start = Math.max(0, stat.size - tailBytes), tail = Buffer.alloc(stat.size - start), lines = tail.toString("utf8", 0, readSync3(file, tail, 0, tail.length, start)).split(`
 `);
     if (lines.pop(), start > 0)
       lines.shift();
-    let result, matched = !1;
+    return { first, lines, truncated: start > 0 };
+  } catch {
+    return;
+  } finally {
+    if (file !== void 0)
+      closeSync3(file);
+  }
+}
+function codexExecutionExit(path, threadId, turnId, callId, codexDirectory) {
+  let transcript = codexTranscript(path, threadId, codexDirectory);
+  if (!transcript)
+    return;
+  try {
+    let { lines } = transcript, result, matched = !1;
     for (let line of lines) {
       if (!line.includes(callId))
         continue;
@@ -10313,9 +10486,6 @@ function codexExecutionExit(path, threadId, turnId, callId, codexDirectory = pro
     return result;
   } catch {
     return;
-  } finally {
-    if (file !== void 0)
-      closeSync3(file);
   }
 }
 var sessionMetadata, executionEvent, exitCode, headerBytes = 262144, tailBytes = 1048576;
@@ -10420,6 +10590,82 @@ var init_fallback_capture = __esm(() => {
   }), toolInput = object({ command: string2().optional(), file_path: string2().optional(), notebook_path: string2().optional() }), toolResult = object({ exit_code: int32().optional(), is_error: boolean2().optional() }), patchResultHeader = /^Exit code: (-?\d{1,10})\r?\nWall time: \d+(?:\.\d+)? seconds\r?\n(?:Total output lines: \d+\r?\n)?Output:\r?\n/, fallbackEvents = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "SessionEnd"], fallbackHosts = _enum(["classic", "codex"]);
 });
 
+// source/codex-usage.ts
+function codexUsage(path, projectRoot, threadId, turnId, expectedParent) {
+  let transcript = codexTranscript(path, threadId), header = metadata.safeParse(transcript?.first).data?.payload;
+  if (!transcript || header?.cwd !== projectRoot)
+    return [];
+  let parent = header.parent_thread_id ?? header.source?.subagent.thread_spawn.parent_thread_id;
+  if (expectedParent && parent !== expectedParent)
+    return [];
+  let events = [], prior = transcript.truncated ? void 0 : [0, 0, 0, 0], turn;
+  for (let line of transcript.lines) {
+    if (!line.includes('"turn_context"') && !line.includes('"token_count"') && !line.includes('"session_meta"'))
+      continue;
+    let record;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      prior = void 0;
+      continue;
+    }
+    if (record.type === "session_meta") {
+      if (object({ id: string2() }).safeParse(record.payload).data?.id !== threadId)
+        prior = void 0, turn = void 0;
+    } else if (record.type === "turn_context")
+      turn = context2.safeParse(record.payload).data;
+    else if (record.type === "event_msg") {
+      let sample = tokenEvent.safeParse(record.payload).data?.info;
+      if (!sample) {
+        prior = void 0;
+        continue;
+      }
+      let { total_token_usage: total, last_token_usage: last } = sample, baseline = prior, verified = baseline && total.every((value, index) => value - baseline[index] === last[index]);
+      if (prior = total, !verified || !turn || turn.turn_id !== turnId && (!expectedParent || turn.root_turn_id !== turnId) || turn.cwd !== projectRoot || last.every((value) => value === 0) || last[1] + last[2] > last[0] || events.length >= 256)
+        continue;
+      let observedAt = Date.parse(record.timestamp ?? ""), evidence = incomingEvidence.safeParse({
+        kind: "usage.sample",
+        actor: "host",
+        captureMode: "codex",
+        projectRoot,
+        sessionId: "codex:" + threadId,
+        turnId: turn.turn_id,
+        sourceId: "tokens:" + turn.turn_id + ":" + total.join("-"),
+        observedAt,
+        sequence: 0,
+        model: turn.model,
+        effort: turn.effort ?? void 0,
+        provider: header.model_provider,
+        parentSessionId: parent ? "codex:" + parent : void 0,
+        usage: { input: last[0] - last[1] - last[2], cacheRead: last[1], cacheWrite: last[2], output: last[3] }
+      });
+      if (evidence.success)
+        events.push(evidence.data);
+    }
+  }
+  return events;
+}
+var label, tokenCount, counters, metadata, context2, tokenEvent;
+var init_codex_usage = __esm(() => {
+  init_zod();
+  init_codex_execution();
+  init_capture_record();
+  label = string2().regex(/^[\w.:-]{1,128}$/), tokenCount = number2().int().nonnegative(), counters = object({
+    input_tokens: tokenCount,
+    cached_input_tokens: tokenCount,
+    cache_write_input_tokens: tokenCount.optional(),
+    output_tokens: tokenCount
+  }).transform((tokens) => [tokens.input_tokens, tokens.cached_input_tokens, tokens.cache_write_input_tokens ?? 0, tokens.output_tokens]), metadata = object({ payload: object({
+    cwd: string2(),
+    parent_thread_id: label.nullish(),
+    model_provider: label.optional(),
+    source: object({ subagent: object({ thread_spawn: object({ parent_thread_id: label }) }) }).optional().catch(void 0)
+  }) }), context2 = object({ turn_id: label, root_turn_id: label.nullish(), cwd: string2(), model: label.optional(), effort: label.nullish() }), tokenEvent = object({
+    type: literal("token_count"),
+    info: object({ total_token_usage: counters, last_token_usage: counters })
+  });
+});
+
 // source/capture-writer.ts
 import { homedir as homedir2 } from "node:os";
 import { join as join6 } from "node:path";
@@ -10436,7 +10682,7 @@ async function runCapture(args) {
     }, host = args[0] === "hook" ? fallbackHosts.parse(args[1]) : "mod";
     if (!captureEnabled(host))
       process.exit(0);
-    let input = await readEnvelope(524288), event = host === "mod" ? void 0 : fallbackEvidence(host, input), batch = host === "mod" ? captureEnvelope.parse(input) : { events: event ? [event] : [], gaps: [], losses: [] }, projects = /* @__PURE__ */ new Map, unattributed = !1;
+    let input = await readEnvelope(524288), event = host === "mod" ? void 0 : fallbackEvidence(host, input), hook = host === "codex" ? usageHook.safeParse(input).data : void 0, usage = hook?.hook_event_name === "Stop" ? codexUsage(hook.transcript_path, hook.cwd, hook.session_id, hook.turn_id) : hook?.hook_event_name === "SubagentStop" ? codexUsage(hook.agent_transcript_path, hook.cwd, hook.agent_id, hook.turn_id, hook.session_id) : [], batch = host === "mod" ? captureEnvelope.parse(input) : { events: event ? [event, ...usage] : usage, gaps: [], losses: [] }, projects = /* @__PURE__ */ new Map, unattributed = !1;
     for (let value of batch.events) {
       let parsed = incomingEvidence.safeParse(value);
       if (parsed.success)
@@ -10476,10 +10722,17 @@ async function runCapture(args) {
     console.error("historian_capture_write_failed"), process.exitCode = 1;
   }
 }
+var usageContext, usageHook;
 var init_capture_writer = __esm(async () => {
   init_capture_record();
   init_project_identity();
+  init_codex_usage();
+  init_zod();
   init_fallback_capture();
+  usageContext = object({ cwd: string2(), session_id: string2(), turn_id: string2() }), usageHook = discriminatedUnion("hook_event_name", [
+    usageContext.extend({ hook_event_name: literal("Stop"), transcript_path: string2() }),
+    usageContext.extend({ hook_event_name: literal("SubagentStop"), agent_transcript_path: string2(), agent_id: string2() })
+  ]);
 });
 
 // node_modules/zod/v3/helpers/util.js
@@ -23631,7 +23884,7 @@ var init_plugin = __esm(() => {
   plugin_default = {
     name: "historian",
     displayName: "Historian",
-    version: "0.1.6",
+    version: "0.1.7",
     description: "Build a local history of project decisions and their evidence, then review how you work in Claude Code.",
     author: { name: "Lost Gradient" },
     license: "MIT",
@@ -23646,7 +23899,7 @@ var init_plugin = __esm(() => {
 });
 
 // source/codex-timeline.ts
-import { randomUUID as randomUUID8 } from "node:crypto";
+import { randomUUID as randomUUID7 } from "node:crypto";
 import { readFileSync as readFileSync3 } from "node:fs";
 function result(text, metadata) {
   return { content: [{ type: "text", text }], ...metadata ? { _meta: metadata } : {} };
@@ -23682,7 +23935,7 @@ function registerCodexTimeline(server, dataDirectory, getProject, hasTurn) {
         let data = archive.pane(filters, !1);
         if (!("entries" in data) || !data.entries)
           return failure2(void 0);
-        let panel = randomUUID8();
+        let panel = randomUUID7();
         panels.set(panel, new Set(data.entries.map((entry) => entry.id)));
         if (panels.size > panelLimit) {
           let oldest = panels.keys().next();
@@ -23742,13 +23995,15 @@ var init_codex_timeline = __esm(async () => {
 });
 
 // source/mcp.ts
-import { realpathSync as realpathSync5 } from "node:fs";
-import { isAbsolute as isAbsolute5 } from "node:path";
+import { execFile } from "node:child_process";
+import { randomUUID as randomUUID8 } from "node:crypto";
+import { realpathSync as realpathSync6 } from "node:fs";
+import { isAbsolute as isAbsolute5, join as join7 } from "node:path";
 function toolError(code) {
   return { content: [{ type: "text", text: code }], structuredContent: { code }, isError: !0 };
 }
-async function serveHistorian(dataDirectory, codex) {
-  let claudeProjectDirectory = codex ? void 0 : string2().min(1).parse(process.env.CLAUDE_PROJECT_DIR), projectIdentity = claudeProjectDirectory ? resolveProject(claudeProjectDirectory, dataDirectory) : void 0, boundTurn;
+async function serveHistorian(dataDirectory, profile) {
+  let codex = profile === "codex", owner = profile === "owner", claudeProjectDirectory = codex ? void 0 : owner ? process.cwd() : string2().min(1).parse(process.env.CLAUDE_PROJECT_DIR), projectIdentity = claudeProjectDirectory ? resolveProject(claudeProjectDirectory, dataDirectory) : void 0, boundTurn;
   function codexContext(metadata) {
     let parsed = codexModelMetadata.safeParse(metadata).data;
     if (!parsed || !boundTurn)
@@ -23758,7 +24013,7 @@ async function serveHistorian(dataDirectory, codex) {
       return;
     if (cwd !== void 0)
       try {
-        if (!isAbsolute5(cwd) || realpathSync5(cwd) !== projectIdentity?.projectRoot)
+        if (!isAbsolute5(cwd) || realpathSync6(cwd) !== projectIdentity?.projectRoot)
           return;
       } catch {
         return;
@@ -23774,17 +24029,17 @@ async function serveHistorian(dataDirectory, codex) {
     return current;
   }
   let server = new McpServer({ name: plugin_default.name, version: plugin_default.version });
-  function invoke(tool, binding, input, metadata) {
+  async function invoke(tool, binding, input, metadata) {
     try {
       let context = codex ? codexContext(metadata) : void 0;
-      if (codex ? !context : !binding)
+      if (!owner && (codex ? !context : !binding))
         throw new ArchiveError("historian_context_unavailable");
       let current = getProject(), archive = openArchive(dataDirectory, current);
       try {
-        let token = context ? archive.bind({ ...context, projectRoot: current.projectRoot, operation: tool }) : binding;
+        let token = context ? archive.bind({ ...context, projectRoot: current.projectRoot, operation: tool }) : owner ? archive.bind({ projectRoot: current.projectRoot, sessionId: "local-owner", toolUseId: randomUUID8(), operation: tool }) : binding;
         if (!token)
           throw new ArchiveError("historian_context_unavailable");
-        let { imageContent, ...receipt } = input(archive, token), media = object({ type: literal("image"), mimeType: string2(), data: string2() }).safeParse(imageContent);
+        let { imageContent, ...receipt } = await input(archive, token), media = object({ type: literal("image"), mimeType: string2(), data: string2() }).safeParse(imageContent);
         return { content: [{ type: "text", text: JSON.stringify(receipt) }, ...media.success ? [media.data] : []], structuredContent: receipt };
       } finally {
         archive.close();
@@ -23794,7 +24049,7 @@ async function serveHistorian(dataDirectory, codex) {
       return toolError(code);
     }
   }
-  let binding = string2().uuid().optional().describe("Injected by the Historian Mod"), writeBinding = codex ? {} : { historianBinding: binding }, writeAnnotations = { readOnlyHint: !1, destructiveHint: !1, openWorldHint: !1 };
+  let binding = string2().uuid().optional().describe("Injected by the Historian Mod"), writeBinding = codex || owner ? {} : { historianBinding: binding }, ownerAttribution = owner ? { actor: "user", captureMode: "manual" } : {}, writeAnnotations = { readOnlyHint: !1, destructiveHint: !1, openWorldHint: !1 };
   if (codex)
     registerCodexTimeline(server, dataDirectory, getProject, (metadata) => Boolean(codexContext(metadata))), server.registerTool("bind_codex_turn", {
       description: "Internal Codex lifecycle hook. Requires host hook metadata.",
@@ -23806,7 +24061,7 @@ async function serveHistorian(dataDirectory, codex) {
       try {
         if (!isAbsolute5(cwd))
           return toolError("historian_context_unavailable");
-        let projectDirectory = realpathSync5(cwd);
+        let projectDirectory = realpathSync6(cwd);
         if (projectIdentity && projectDirectory !== projectIdentity.projectRoot)
           return toolError("historian_context_unavailable");
         let identity = resolveProject(projectDirectory, dataDirectory);
@@ -23821,7 +24076,7 @@ async function serveHistorian(dataDirectory, codex) {
     server.registerTool("record_process_review", {
       description: "Save a cited process retrospective so the owner can browse it and track experiments in Historian. Call only when the user asks to save the review. Proposal finding indexes start at zero.",
       inputSchema: { ...processReviewInput.shape, historianBinding: binding }
-    }, ({ historianBinding, ...review }) => invoke("record_process_review", historianBinding, (archive) => archive.recordProcessReview(historianBinding, processReviewInput.parse(review))));
+    }, ({ historianBinding, ...review }) => invoke("record_process_review", historianBinding, (archive, token) => archive.recordProcessReview(token, processReviewInput.parse(review))));
   if (server.registerTool("record_note", {
     description: "Record a short project history note and return its host attribution.",
     annotations: writeAnnotations,
@@ -23832,7 +24087,7 @@ async function serveHistorian(dataDirectory, codex) {
     })
   }, ({ text, ...arguments_ }, extra) => {
     let { historianBinding, ...metadata } = { historianBinding: void 0, ...arguments_ };
-    return invoke("record_note", typeof historianBinding === "string" ? historianBinding : void 0, (archive, token) => archive.record("record_note", token, text, { metadata }), extra._meta);
+    return invoke("record_note", typeof historianBinding === "string" ? historianBinding : void 0, (archive, token) => archive.record("record_note", token, text, { metadata, ...ownerAttribution }), extra._meta);
   }), server.registerTool("save_image", {
     description: "Archive an existing project-relative PNG or JPEG, or supply base64 image bytes and return its receipt.",
     annotations: writeAnnotations,
@@ -23849,26 +24104,88 @@ async function serveHistorian(dataDirectory, codex) {
     return invoke("save_image", typeof historianBinding === "string" ? historianBinding : void 0, (archive, token) => {
       if (Boolean(path) === Boolean(data) || Boolean(data) !== Boolean(mimeType))
         throw new ArchiveError("historian_invalid_image_input");
-      return archive.record("save_image", token, path ?? data ?? "", { caption, metadata, mimeType });
+      return archive.record("save_image", token, path ?? data ?? "", { caption, metadata, mimeType, ...ownerAttribution });
     }, extra._meta);
   }), !codex)
     server.registerTool("search_history", {
       description: "Find project notes, captures, images and cited claims. Dates are epoch milliseconds.",
       annotations: { readOnlyHint: !0 },
       inputSchema: { ...historyFilters.shape, historianBinding: binding }
-    }, ({ historianBinding, ...filters }) => invoke("search_history", historianBinding, (archive) => archive.read("search_history", historianBinding, filters))), server.registerTool("get_history", {
+    }, ({ historianBinding, ...filters }) => invoke("search_history", historianBinding, (archive, token) => archive.read("search_history", token, filters))), server.registerTool("get_history", {
       description: "Read a project history record or episode with revisions, attachments and bounded supporting evidence. Pass the same time, session or worktree bounds as scope. Prefix a claim ID with episode: to read its episode.",
       annotations: { readOnlyHint: !0 },
       inputSchema: { ...historySelection.shape, historianBinding: binding }
-    }, ({ historianBinding, ...selection }) => invoke("get_history", historianBinding, (archive) => archive.read("get_history", historianBinding, selection))), server.registerTool("generate_artifact", {
+    }, ({ historianBinding, ...selection }) => invoke("get_history", historianBinding, (archive, token) => archive.read("get_history", token, selection))), server.registerTool("generate_artifact", {
       description: "Preview or publish an offline history bundle. Set includeImages explicitly and use snapshot to replay a frozen export.",
-      inputSchema: { ...artifactInput.shape, historianBinding: binding }
-    }, ({ historianBinding, ...selection }) => invoke("generate_artifact", historianBinding, (archive) => archive.artifact(historianBinding, selection))), server.registerTool("list_process_experiments", {
+      inputSchema: { ...artifactInput.shape, historianBinding: binding, open: boolean2().optional() }
+    }, ({ historianBinding, open, ...selection }) => invoke("generate_artifact", historianBinding, async (archive, token) => {
+      let publication = archive.artifact(token, selection);
+      if (!owner || !open || !("path" in publication))
+        return publication;
+      let index = join7(publication.path, "index.html"), opener = process.platform === "darwin" ? "open" : "xdg-open", opened = await new Promise((resolve) => {
+        execFile(opener, [index], (error) => resolve(!error));
+      });
+      return { ...publication, index, opened };
+    })), server.registerTool("list_process_experiments", {
       description: "Read saved process experiments, their original success measures, and dated outcome IDs for the current project. Date bounds apply to outcomes, and experiments started before the window carry forward. Topic, session, and worktree match the original review scope.",
       annotations: { readOnlyHint: !0 },
       inputSchema: { ...experimentHistoryInput.shape, historianBinding: binding }
-    }, ({ historianBinding, ...scope }) => invoke("list_process_experiments", historianBinding, (archive) => archive.read("list_process_experiments", historianBinding, scope)));
-  await server.connect(new StdioServerTransport);
+    }, ({ historianBinding, ...scope }) => invoke("list_process_experiments", historianBinding, (archive, token) => archive.read("list_process_experiments", token, scope)));
+  if (owner)
+    server.registerTool("get_status", {
+      description: "Read archive capture, model allowances, and the latest captured sessions.",
+      annotations: { readOnlyHint: !0, openWorldHint: !1 }
+    }, () => {
+      try {
+        let archive = openArchive(dataDirectory, getProject());
+        try {
+          let status = { ...archive.status(), claudeCaptureProfile: process.env.HISTORIAN_CAPTURE_MODE ?? "mod", captureSessions: archive.captureSessions() };
+          return { content: [{ type: "text", text: JSON.stringify(status) }], structuredContent: status };
+        } finally {
+          archive.close();
+        }
+      } catch {
+        return toolError("historian_storage_error");
+      }
+    }), server.registerTool("manage_process_review", {
+      description: "List or read saved reviews, or save an experiment or outcome when asked.",
+      inputSchema: object({ action: processAction })
+    }, ({ action }) => {
+      try {
+        let archive = openArchive(dataDirectory, getProject());
+        try {
+          let result = archive.pane({ limit: 5, offset: 0 }, !1, void 0, action);
+          return { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result };
+        } finally {
+          archive.close();
+        }
+      } catch (error) {
+        return toolError(error instanceof ArchiveError ? error.message : "historian_storage_error");
+      }
+    });
+  server.registerTool("get_usage", {
+    description: "Read recorded model usage for a project session family and time window.",
+    annotations: { readOnlyHint: !0, openWorldHint: !1 },
+    inputSchema: object({ ...usageInput.shape, historianBinding: binding })
+  }, ({ historianBinding, ...selection }, extra) => {
+    if (!owner)
+      return invoke("get_usage", historianBinding, (archive, token) => archive.read("get_usage", token, selection), extra._meta);
+    try {
+      let __stack = [];
+      try {
+        let identity = getProject();
+        const database = __using(__stack, new Database(archiveFilename(dataDirectory, identity.archiveId), !0), 0);
+        let result = usageReport(database, identity.archiveId, selection);
+        return { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result };
+      } catch (_catch) {
+        var _err = _catch, _hasErr = 1;
+      } finally {
+        __callDispose(__stack, _err, _hasErr);
+      }
+    } catch (error) {
+      return toolError(error instanceof ArchiveError ? error.message : "historian_storage_error");
+    }
+  }), await server.connect(new StdioServerTransport);
 }
 var identifier3, codexHookInput, codexHookMetadata, codexModelMetadata;
 var init_mcp2 = __esm(async () => {
@@ -23879,11 +24196,13 @@ var init_mcp2 = __esm(async () => {
   init_artifact_snapshot();
   init_history_lookup();
   init_process_review();
+  init_usage_report();
   init_project_image();
   init_project_identity();
   await __promiseAll([
     init_archive(),
-    init_codex_timeline()
+    init_codex_timeline(),
+    init_archive_storage()
   ]);
   identifier3 = string2().min(1).max(128).regex(/^\S+$/), codexHookInput = object({ cwd: string2().min(1).max(4096), session_id: identifier3, turn_id: identifier3 }), codexHookMetadata = object({
     threadId: identifier3,
@@ -23906,83 +24225,28 @@ init_history_lookup();
 init_process_review();
 init_project_identity();
 init_fallback_capture();
+init_capture_record();
 await init_archive();
 import { randomUUID as randomUUID9 } from "node:crypto";
 import { homedir as homedir3 } from "node:os";
-import { join as join7 } from "node:path";
+import { join as join8 } from "node:path";
 
-// source/local.ts
-init_zod();
+// source/hook-configuration.ts
 init_fallback_capture();
-init_history_lookup();
-init_process_review();
-init_project_identity();
-await init_archive();
-import { execFile } from "node:child_process";
-import { randomUUID as randomUUID7 } from "node:crypto";
-import { join as join5 } from "node:path";
-import { promisify } from "node:util";
 var shellArgument = (value) => "'" + value.replaceAll("'", `'"'"'`) + "'";
-async function localCommand(dataDirectory, args) {
-  let [command, argument] = args;
-  if (command === "hooks") {
-    if (argument !== "claude" && argument !== "codex")
-      throw Error("Expected local hooks claude or codex");
-    let host = argument === "claude" ? "classic" : argument, entry = [process.argv[1]], handler = { type: "command", command: [process.execPath, ...entry, "capture", "hook", host].map(shellArgument).join(" ") }, events = host === "classic" ? [...fallbackEvents, "PostToolUseFailure"] : fallbackEvents, matcher = host === "classic" ? "^(Bash|Edit|Write|NotebookEdit)$" : "^(Bash|apply_patch)$";
-    return { hooks: Object.fromEntries(events.map((event) => [event, [{
-      ...event.startsWith("PostToolUse") ? { matcher } : {},
-      hooks: [handler]
-    }]])) };
-  }
-  let input = argument === void 0 ? {} : JSON.parse(argument), identity = resolveProject(process.cwd(), dataDirectory), archive = openArchive(dataDirectory, identity);
-  function binding(tool) {
-    return archive.bind({ projectRoot: identity.projectRoot, sessionId: "local-owner", toolUseId: randomUUID7(), operation: tool });
-  }
-  try {
-    switch (command) {
-      case "status":
-        return { ...archive.status(), claudeCaptureProfile: process.env.HISTORIAN_CAPTURE_MODE ?? "mod", captureSessions: archive.captureSessions() };
-      case "open":
-      case "export": {
-        let publication = archive.artifact(binding("generate_artifact"), input);
-        if (command !== "open" || !("path" in publication))
-          return publication;
-        let index = join5(publication.path, "index.html"), opener = process.platform === "darwin" ? "open" : "xdg-open", opened = await promisify(execFile)(opener, [index]).then(() => !0, () => !1);
-        return { ...publication, index, opened };
-      }
-      case "search":
-        return archive.read("search_history", binding("search_history"), input);
-      case "evidence":
-        return archive.read("get_history", binding("get_history"), input);
-      case "experiments":
-        return archive.read("list_process_experiments", binding("list_process_experiments"), experimentHistoryInput.parse(input));
-      case "process":
-        return archive.pane({ limit: 5, offset: 0 }, !1, void 0, processAction.parse(input));
-      case "save-review":
-        return archive.recordProcessReview(binding("record_process_review"), processReviewInput.parse(await readEnvelope(65536)));
-      case "note": {
-        let { text, ...metadata } = noteMetadata.extend({ text: string2().trim().min(1).max(2048) }).parse(await readEnvelope(16384));
-        return archive.record("record_note", binding("record_note"), text, { metadata, actor: "user", captureMode: "manual" });
-      }
-      case "image": {
-        let { path, caption, ...metadata } = strictObject({
-          path: string2().min(1).max(1024),
-          caption: string2().max(512).optional(),
-          ...noteMetadata.pick({ anchor: !0, sourceKind: !0, retryKey: !0 }).shape
-        }).parse(input);
-        return archive.record("save_image", binding("save_image"), path, { caption, metadata, actor: "user", captureMode: "manual" });
-      }
-      default:
-        throw Error("Expected local status, hooks, open, export, search, evidence, note, image, process, experiments, or save-review");
-    }
-  } finally {
-    archive.close();
-  }
+function hookConfiguration(hostname) {
+  if (hostname !== "claude" && hostname !== "codex")
+    throw Error("Expected manage hooks claude or codex");
+  let host = hostname === "claude" ? "classic" : hostname, entry = [process.argv[1]], handler = { type: "command", command: [process.execPath, ...entry, "capture", "hook", host].map(shellArgument).join(" ") }, events = host === "classic" ? [...fallbackEvents, "PostToolUseFailure"] : [...fallbackEvents, "SubagentStop"], matcher = host === "classic" ? "^(Bash|Edit|Write|NotebookEdit)$" : "^(Bash|apply_patch)$";
+  return { hooks: Object.fromEntries(events.map((event) => [event, [{
+    ...event.startsWith("PostToolUse") ? { matcher } : {},
+    hooks: [handler]
+  }]])) };
 }
 
 // source/host.ts
 process.umask(63);
-var dataDirectory = process.env.HISTORIAN_DATA_DIRECTORY ?? join7(homedir3(), ".local", "share", "historian");
+var dataDirectory = process.env.HISTORIAN_DATA_DIRECTORY ?? join8(homedir3(), ".local", "share", "historian");
 if (process.argv[2] === "runtime")
   console.log(JSON.stringify({ platform: process.platform, architecture: process.arch }));
 else if (process.argv[2] === "capture") {
@@ -24018,13 +24282,15 @@ else if (process.argv[2] === "capture") {
       decisionsOnly: boolean2(),
       recordId: recordReference.optional(),
       archiveId: string2().optional(),
-      process: processAction.optional()
-    }).parse(await readEnvelope(16384)), identity = resolveProject(input.projectRoot, dataDirectory);
-    if (input.archiveId && input.archiveId !== identity.archiveId || (input.process?.action === "experiment" || input.process?.action === "outcome") && !input.archiveId)
+      process: processAction.optional(),
+      settings: captureSettingsAction.optional()
+    }).parse(await readEnvelope(32768)), identity = resolveProject(input.projectRoot, dataDirectory), changesSettings = input.settings && input.settings.action !== "read";
+    if (input.archiveId && input.archiveId !== identity.archiveId || (changesSettings || input.process?.action === "experiment" || input.process?.action === "outcome") && !input.archiveId || input.settings && (input.recordId || input.process))
       throw new ArchiveError("historian_context_unavailable");
     let archive = openArchive(dataDirectory, identity);
     try {
-      console.log(JSON.stringify(archive.pane({ ...input.filters, limit: Math.min(input.filters.limit, 5) }, input.decisionsOnly, input.recordId, input.process)));
+      let result = archive.pane({ ...input.filters, limit: Math.min(input.filters.limit, 5) }, input.decisionsOnly, input.recordId, input.process, input.settings);
+      console.log(JSON.stringify(input.settings ? { ...result, automaticSynthesisAvailable: captureEnabled("mod") } : result));
     } finally {
       archive.close();
     }
@@ -24033,17 +24299,14 @@ else if (process.argv[2] === "capture") {
   }
 else if (process.argv[2] === "serve") {
   await init_mcp2();
-  await serveHistorian(dataDirectory, process.argv[3] === "codex");
-} else if (process.argv[2] === "local")
-  try {
-    console.log(JSON.stringify(await localCommand(dataDirectory, process.argv.slice(3)), null, 2));
-  } catch (error) {
-    console.error(error instanceof ArchiveError ? error.message : "historian_local_command_failed"), process.exitCode = 1;
-  }
-else if (process.argv[2] === "manage") {
+  let profile = _enum(["owner", "codex", "claude"]).parse(process.argv[3] ?? "claude");
+  await serveHistorian(dataDirectory, profile);
+} else if (process.argv[2] === "manage") {
   let [command, confirmation] = process.argv.slice(3);
+  if (command === "hooks")
+    console.log(JSON.stringify(hookConfiguration(confirmation), null, 2)), process.exit(0);
   if (command !== "status" && command !== "history" && command !== "decisions" && command !== "pause" && command !== "resume" && command !== "purge" && command !== "configure" && command !== "correct" && command !== "authorize-synthesis")
-    throw Error("Expected status, history, decisions, pause, resume, configure <json>, correct <record-id>, authorize-synthesis <requests>, or purge <archive-id>");
+    throw Error("Expected hooks, status, history, decisions, pause, resume, configure <json>, correct <record-id>, authorize-synthesis <requests>, or purge <archive-id>");
   let archive = openArchive(dataDirectory, resolveProject(process.cwd(), dataDirectory));
   try {
     if (command === "pause" || command === "resume")
@@ -24068,7 +24331,7 @@ else if (process.argv[2] === "manage") {
     archive.close();
   }
 } else
-  throw Error("Expected bind, pane, serve, synthesize, local, or manage");
+  throw Error("Expected bind, capture, pane, serve, synthesize, or manage");
 function confirmDecimalRequests(value) {
   return value && /^(?:0|[1-9][0-9]{0,3})$/.test(value) ? Number(value) : void 0;
 }
