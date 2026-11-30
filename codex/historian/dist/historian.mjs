@@ -10432,7 +10432,7 @@ async function readEnvelope(limit) {
 import { closeSync as closeSync3, constants as constants3, fstatSync as fstatSync2, openSync as openSync3, readSync as readSync3, realpathSync as realpathSync5 } from "node:fs";
 import { homedir } from "node:os";
 import { basename as basename2, isAbsolute as isAbsolute4, join as join5, relative as relative2, sep as sep2 } from "node:path";
-function codexTranscript(path, threadId, codexDirectory = process.env.CODEX_HOME ?? join5(homedir(), ".codex")) {
+function codexTranscript(path, threadId, codexDirectory = process.env.CODEX_HOME ?? join5(homedir(), ".codex"), options) {
   if (!isAbsolute4(path) || !basename2(path).startsWith("rollout-") || !basename2(path).endsWith("-" + threadId + ".jsonl"))
     return;
   let file;
@@ -10446,17 +10446,29 @@ function codexTranscript(path, threadId, codexDirectory = process.env.CODEX_HOME
     let stat = fstatSync2(file);
     if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 18) !== 0)
       return;
-    let header = Buffer.alloc(Math.min(stat.size, headerBytes)), firstLineEnd = header.subarray(0, readSync3(file, header, 0, header.length, 0)).indexOf(10);
-    if (firstLineEnd < 0)
+    let prefixBuffer = Buffer.alloc(Math.min(stat.size, options?.skipInheritedHistory ? tailBytes : headerBytes)), prefix = prefixBuffer.subarray(0, readSync3(file, prefixBuffer, 0, prefixBuffer.length, 0)), firstLineEnd = prefix.indexOf(10);
+    if (firstLineEnd < 0 || firstLineEnd >= headerBytes)
       return;
-    let first = JSON.parse(header.toString("utf8", 0, firstLineEnd));
-    if (sessionMetadata.safeParse(first).data?.payload.id !== threadId)
+    let first = JSON.parse(prefix.toString("utf8", 0, firstLineEnd)), metadata = sessionMetadata.safeParse(first).data;
+    if (metadata?.payload.id !== threadId)
       return;
-    let start = Math.max(0, stat.size - tailBytes), tail = Buffer.alloc(stat.size - start), lines = tail.toString("utf8", 0, readSync3(file, tail, 0, tail.length, start)).split(`
+    let ownedStart = 0, ordinal = metadata.payload.subagent_history_start_ordinal;
+    if (options?.skipInheritedHistory && ordinal !== void 0) {
+      let boundary = int().nonnegative().safeParse(ordinal);
+      if (!boundary.success)
+        return;
+      for (let record = 0;record < boundary.data; record++) {
+        let lineEnd = prefix.indexOf(10, ownedStart);
+        if (lineEnd < 0)
+          return;
+        ownedStart = lineEnd + 1;
+      }
+    }
+    let start = Math.max(ownedStart, stat.size - tailBytes), truncated = start > ownedStart, tail = prefix.length === stat.size ? prefix.subarray(start) : Buffer.alloc(stat.size - start), length = prefix.length === stat.size ? tail.length : readSync3(file, tail, 0, tail.length, start), lines = tail.toString("utf8", 0, length).split(`
 `);
-    if (lines.pop(), start > 0)
+    if (lines.pop(), truncated)
       lines.shift();
-    return { first, lines, truncated: start > 0 };
+    return { first, lines, truncated };
   } catch {
     return;
   } finally {
@@ -10491,7 +10503,10 @@ function codexExecutionExit(path, threadId, turnId, callId, codexDirectory) {
 var sessionMetadata, executionEvent, exitCode, headerBytes = 262144, tailBytes = 1048576;
 var init_codex_execution = __esm(() => {
   init_zod();
-  sessionMetadata = object({ type: literal("session_meta"), payload: object({ id: string2() }) }), executionEvent = object({
+  sessionMetadata = object({
+    type: literal("session_meta"),
+    payload: object({ id: string2(), subagent_history_start_ordinal: unknown().optional() })
+  }), executionEvent = object({
     type: literal("event_msg"),
     payload: object({
       type: literal("item_completed"),
@@ -10592,7 +10607,7 @@ var init_fallback_capture = __esm(() => {
 
 // source/codex-usage.ts
 function codexUsage(path, projectRoot, threadId, turnId, expectedParent) {
-  let transcript = codexTranscript(path, threadId), header = metadata.safeParse(transcript?.first).data?.payload;
+  let transcript = codexTranscript(path, threadId, void 0, { skipInheritedHistory: !0 }), header = metadata.safeParse(transcript?.first).data?.payload;
   if (!transcript || header?.cwd !== projectRoot)
     return [];
   let parent = header.parent_thread_id ?? header.source?.subagent.thread_spawn.parent_thread_id;
@@ -23884,7 +23899,7 @@ var init_plugin = __esm(() => {
   plugin_default = {
     name: "historian",
     displayName: "Historian",
-    version: "0.1.7",
+    version: "0.1.8",
     description: "Build a local history of project decisions and their evidence, then review how you work in Claude Code.",
     author: { name: "Lost Gradient" },
     license: "MIT",
