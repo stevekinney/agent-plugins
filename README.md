@@ -14,7 +14,7 @@ Register the marketplace once for each host. Run the project-scoped installs fro
 ### Claude Code
 
 ```sh
-claude plugin marketplace add stevekinney/lostgradient-plugins
+claude plugin marketplace add stevekinney/agent-plugins
 claude plugin install historian@lostgradient --scope project
 claude plugin install peanut-gallery@lostgradient --scope project
 ```
@@ -24,7 +24,7 @@ Use `--scope user` on an install for availability across projects. To refresh th
 ### Codex
 
 ```sh
-codex plugin marketplace add stevekinney/lostgradient-plugins
+codex plugin marketplace add stevekinney/agent-plugins
 codex plugin add historian@lostgradient
 codex plugin add peanut-gallery@lostgradient
 ```
@@ -33,20 +33,20 @@ To refresh the registered catalog, run `codex plugin marketplace upgrade lostgra
 
 ## Move an existing installation
 
-The marketplace is still named `lostgradient`, and plugin identifiers are unchanged. If `plugin marketplace list` shows `stevekinney/historian` as the catalog source, change that registration in place. This preserves installed versions, plugin activation, and Historian archives. Close active host sessions before changing their settings. Catalogs from a local ZIP or managed configuration have their own registration settings.
+The marketplace is still named `lostgradient`, and plugin identifiers are unchanged. If `plugin marketplace list` shows `stevekinney/historian` or `stevekinney/lostgradient-plugins` as the catalog source, change that registration in place. This preserves installed versions, plugin activation, and Historian archives. Close active host sessions before changing their settings. Catalogs from a local ZIP or managed configuration have their own registration settings.
 
 ### Claude Code migration
 
 In the settings file that declares the old marketplace, find `extraKnownMarketplaces.lostgradient.source`. This is usually `~/.claude/settings.json` for a user registration or `.claude/settings.json` for a project registration. Set the source object to the following value and preserve the surrounding settings.
 
 ```json
-{ "source": "github", "repo": "stevekinney/lostgradient-plugins" }
+{ "source": "github", "repo": "stevekinney/agent-plugins" }
 ```
 
 Register the new source at the same scope. For a user registration:
 
 ```sh
-claude plugin marketplace add stevekinney/lostgradient-plugins --scope user
+claude plugin marketplace add stevekinney/agent-plugins --scope user
 claude plugin marketplace list
 claude plugin list
 ```
@@ -60,10 +60,10 @@ In `~/.codex/config.toml` or the active `CODEX_HOME` configuration, update the e
 ```toml
 [marketplaces.lostgradient]
 source_type = "git"
-source = "https://github.com/stevekinney/lostgradient-plugins.git"
+source = "https://github.com/stevekinney/agent-plugins.git"
 ```
 
-Remove the previous `ref = "marketplace"` from this table so the catalog uses the new repository's default branch. Refresh the source and check the installation.
+If present, remove the previous `ref = "marketplace"` from this table so the catalog uses the new repository's default branch. Refresh the source and check the installation.
 
 ```sh
 codex plugin marketplace upgrade lostgradient
@@ -73,7 +73,7 @@ codex plugin list --marketplace lostgradient
 
 ### Rollback
 
-Restore the old source and `marketplace` ref in the same settings entry. In Claude Code, add `'stevekinney/historian#marketplace'` again at the original scope. In Codex, run `codex plugin marketplace upgrade lostgradient` again. The old catalog remains available as a snapshot.
+Restore the previous source in the same settings entry, including its original ref if one was set. In Claude Code, add that source again at the original scope. In Codex, run `codex plugin marketplace upgrade lostgradient` again. The old catalog remains available as a snapshot.
 
 ## Publish a plugin update
 
