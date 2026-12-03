@@ -39,6 +39,10 @@ codex plugin add brain-jar@lostgradient
 
 To refresh the registered catalog, run `codex plugin marketplace upgrade lostgradient`. Open a fresh session after installing. Review Historian's hooks in Codex before capture, and follow the Peanut Gallery README to install its reviewers in a project.
 
+## Upgrade installed plugins
+
+In Claude Code, run `claude plugin marketplace update lostgradient`, then run `claude plugin update historian@lostgradient` with the corresponding plugin name and the original install scope. In Codex, run `codex plugin marketplace upgrade lostgradient` to refresh the catalog and update installed packages. Open a fresh session after the update.
+
 ## Move an existing installation
 
 The marketplace is still named `lostgradient`, and plugin identifiers are unchanged. If `plugin marketplace list` shows `stevekinney/historian` or `stevekinney/lostgradient-plugins` as the catalog source, change that registration in place. This preserves installed versions, plugin activation, and Historian archives. Close active host sessions before changing their settings. Catalogs from a local ZIP or managed configuration have their own registration settings.
