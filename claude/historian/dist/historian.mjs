@@ -23899,7 +23899,7 @@ var init_plugin = __esm(() => {
   plugin_default = {
     name: "historian",
     displayName: "Historian",
-    version: "0.1.9",
+    version: "0.1.10",
     description: "Record local project history, decisions, and evidence across Claude Code and Codex.",
     author: { name: "Lost Gradient" },
     repository: "https://github.com/stevekinney/historian",

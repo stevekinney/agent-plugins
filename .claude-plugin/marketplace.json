@@ -1,8 +1,8 @@
 {
-  "name": "lostgradient",
-  "description": "Lost Gradient plugins for project history, software delivery, interface review, and Obsidian.",
+  "name": "stevekinney",
+  "description": "Steve Kinney’s plugins for project history, software delivery, interface review, and Obsidian.",
   "owner": {
-    "name": "Lost Gradient"
+    "name": "Steve Kinney"
   },
   "plugins": [
     {
