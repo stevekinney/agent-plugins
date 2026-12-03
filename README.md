@@ -1,15 +1,19 @@
 # Lost Gradient plugin marketplace
 
+<img src="./assets/icon.png" width="96" height="96" alt="Lost Gradient marketplace icon">
+
 Install Lost Gradient plugins for Claude Code and Codex from this catalog. The source repositories publish their own versions. This repository contains the catalogs and the corresponding installable packages.
 
 | Plugin | Hosts | Source |
 | --- | --- | --- |
 | Historian | Claude Code and Codex | [Historian](https://github.com/stevekinney/historian) |
 | Peanut Gallery | Claude Code and Codex | [Peanut Gallery](https://github.com/stevekinney/peanut-gallery) |
+| Loupe | Claude Code and Codex | [Loupe](https://github.com/stevekinney/loupe) |
+| Brain Jar | Claude Code and Codex | [Brain Jar](https://github.com/stevekinney/brain-jar) |
 
-## New installations
+## Install
 
-Register the marketplace once for each host. Run the project-scoped installs from the project that will use the plugins. Choose either plugin or install both.
+Register the marketplace once for each host. Run the project-scoped installs from the project that will use the plugins. Run the install lines for the plugins you want.
 
 ### Claude Code
 
@@ -17,6 +21,8 @@ Register the marketplace once for each host. Run the project-scoped installs fro
 claude plugin marketplace add stevekinney/agent-plugins
 claude plugin install historian@lostgradient --scope project
 claude plugin install peanut-gallery@lostgradient --scope project
+claude plugin install loupe@lostgradient --scope project
+claude plugin install brain-jar@lostgradient --scope user
 ```
 
 Use `--scope user` on an install for availability across projects. To refresh the registered catalog, run `claude plugin marketplace update lostgradient`.
@@ -27,6 +33,8 @@ Use `--scope user` on an install for availability across projects. To refresh th
 codex plugin marketplace add stevekinney/agent-plugins
 codex plugin add historian@lostgradient
 codex plugin add peanut-gallery@lostgradient
+codex plugin add loupe@lostgradient
+codex plugin add brain-jar@lostgradient
 ```
 
 To refresh the registered catalog, run `codex plugin marketplace upgrade lostgradient`. Open a fresh session after installing. Review Historian's hooks in Codex before capture, and follow the Peanut Gallery README to install its reviewers in a project.

@@ -1,6 +1,6 @@
 {
   "name": "lostgradient",
-  "description": "Lost Gradient plugins for software delivery and project history.",
+  "description": "Lost Gradient plugins for project history, software delivery, interface review, and Obsidian.",
   "owner": {
     "name": "Lost Gradient"
   },
@@ -8,18 +8,42 @@
     {
       "name": "historian",
       "displayName": "Historian",
-      "author": { "name": "Lost Gradient" },
+      "author": {
+        "name": "Lost Gradient"
+      },
       "repository": "https://github.com/stevekinney/historian",
       "source": "./claude/historian",
-      "description": "Browse local project history and decision evidence."
+      "description": "Record local project history, decisions, and evidence across Claude Code and Codex."
     },
     {
       "name": "peanut-gallery",
       "displayName": "Peanut Gallery",
-      "author": { "name": "Lost Gradient" },
+      "author": {
+        "name": "Lost Gradient"
+      },
       "repository": "https://github.com/stevekinney/peanut-gallery",
       "description": "Plan, deliver and review software with evidence at each handoff.",
       "source": "./plugins/peanut-gallery"
+    },
+    {
+      "name": "loupe",
+      "displayName": "Loupe",
+      "author": {
+        "name": "Lost Gradient"
+      },
+      "repository": "https://github.com/stevekinney/loupe",
+      "source": "./plugins/loupe",
+      "description": "Interface quality rules and checks for coding agents: 263 known UI defects, each with its fix and one check with an exact pass condition."
+    },
+    {
+      "name": "brain-jar",
+      "displayName": "Brain Jar",
+      "author": {
+        "name": "Lost Gradient"
+      },
+      "repository": "https://github.com/stevekinney/brain-jar",
+      "source": "./plugins/brain-jar",
+      "description": "Research, capture, and maintain notes in an existing Obsidian vault."
     }
   ]
 }
