@@ -25548,7 +25548,7 @@ var init_plugin = __esm(() => {
   plugin_default = {
     name: "historian",
     displayName: "Historian",
-    version: "0.2.0",
+    version: "0.2.1",
     description: "Record local project history, decisions, and evidence across Claude Code and Codex.",
     author: { name: "Lost Gradient" },
     repository: "https://github.com/stevekinney/historian",
@@ -25663,7 +25663,7 @@ var init_codex_timeline = __esm(async () => {
 // source/mcp.ts
 import { execFile } from "node:child_process";
 import { randomUUID as randomUUID8 } from "node:crypto";
-import { realpathSync as realpathSync8 } from "node:fs";
+import { readdirSync as readdirSync3, realpathSync as realpathSync8 } from "node:fs";
 import { isAbsolute as isAbsolute8, join as join11 } from "node:path";
 function toolError(code) {
   return { content: [{ type: "text", text: code }], structuredContent: { code }, isError: !0 };
@@ -25694,13 +25694,54 @@ async function serveHistorian(dataDirectory, profile) {
       throw new ArchiveError("historian_context_unavailable");
     return current;
   }
+  function boundProject(token, launch) {
+    let issued = (archiveId) => {
+      try {
+        let __stack = [];
+        try {
+          const database = __using(__stack, new Database(archiveFilename(dataDirectory, archiveId), !0), 0);
+          return database.query("SELECT project_root FROM bindings WHERE token = ? AND expires_at > ?").get(token, Date.now());
+        } catch (_catch) {
+          var _err = _catch, _hasErr = 1;
+        } finally {
+          __callDispose(__stack, _err, _hasErr);
+        }
+      } catch {
+        return null;
+      }
+    }, named = (archiveId, projectRoot) => {
+      let identity;
+      try {
+        identity = resolveProject(projectRoot, dataDirectory);
+      } catch {}
+      if (identity?.archiveId !== archiveId || identity.projectRoot !== projectRoot)
+        throw new ArchiveError("historian_context_unavailable");
+      return identity;
+    }, local = issued(launch.archiveId);
+    if (local)
+      return local.project_root === launch.projectRoot ? launch : named(launch.archiveId, local.project_root);
+    let archives;
+    try {
+      archives = readdirSync3(join11(dataDirectory, "projects"));
+    } catch {
+      return launch;
+    }
+    for (let archiveId of archives) {
+      if (archiveId === launch.archiveId || !/^[\da-f]{64}$/.test(archiveId))
+        continue;
+      let binding = issued(archiveId);
+      if (binding)
+        return named(archiveId, binding.project_root);
+    }
+    return launch;
+  }
   let server = new McpServer({ name: plugin_default.name, version: plugin_default.version });
   async function invoke(tool, binding, input, metadata) {
     try {
       let context = codex ? codexContext(metadata) : void 0;
       if (!owner && (codex ? !context : !binding))
         throw new ArchiveError("historian_context_unavailable");
-      let current = getProject(), archive = openArchive(dataDirectory, current);
+      let launch = getProject(), current = !codex && !owner && binding ? boundProject(binding, launch) : launch, archive = openArchive(dataDirectory, current);
       try {
         let token = context ? archive.bind({ ...context, projectRoot: current.projectRoot, operation: tool }) : owner ? archive.bind({ projectRoot: current.projectRoot, sessionId: "local-owner", toolUseId: randomUUID8(), operation: tool }) : binding;
         if (!token)
