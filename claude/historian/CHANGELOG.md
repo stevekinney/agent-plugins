@@ -1,5 +1,27 @@
 # Historian release notes
 
+## 0.2.0
+
+- Preserve each recorded session's complete host transcript in the project archive, including subagent transcripts, stored tool results, and workflow files. The copy is verbatim and compressed. Pause stops it and purge removes it.
+- Import earlier sessions with `manage backfill <transcript-directory>`. For Codex, name its session folders and add `codex`: Historian keeps only the sessions that ran in this project, reads compressed files, and uses the session IDs the hooks record.
+- `manage status` reports preserved sessions, files, and bytes.
+- Index every prompt, reply, command, edit, commit, pull request, question, answer, subagent, and failure from the preserved transcripts, with the directory and branch where each happened. `manage index rebuild` rebuilds the index from the preserved files.
+- Search the full record with the `search_events` MCP tool: full-text search with filters for kind, actor, tool, outcome, repository, directory, branch, agent, session, and time, and pagination to the end of the history. Open one event in full with `get_event`. Results are redacted. The archive is not.
+- Export a project timeline with `/historian:timeline`: activity by hour, with every commit, pull request, merge, note, and failure marked and linked to its event.
+- Export a step-by-step record of how a project was built with `/historian:build-guide`: one step for each request, citing its commands, changes, questions, and commits.
+- Export an obstacle review with `/historian:obstacle-review`: failures grouped by cause, commands that failed repeatedly, files reworked, interruptions, and denied actions, with counts and citations.
+- These exports cover the whole selected range. Markdown exports no longer contain HTML entities.
+- Record decisions when you ask for a retrospective or decision map, from the session you ask in, with the new `record_decisions` tool. Historian checks every quote against its source and sends no model request of its own.
+- Remove background synthesis: its queue, classifier, daily allowance, `automaticRequestsPerDay` setting, `manage authorize-synthesis`, and pending count. Decisions already recorded are kept.
+- Cite an event from the full record as evidence for a decision, a note, or a saved process review.
+- A retrospective or decision map holds every decision, note, and image in the selected range with the activity they cite, instead of the latest 20 records. It says how much uncited activity it left out. Pass `limit` for the latest records of every kind.
+- An export reads the archive without holding its write lock, so a long export never delays a recording session.
+- This release moves each archive to schema 3 the first time it opens one. An earlier Historian cannot open a moved archive, so update every installation that shares an archive together.
+- `manage status` and `get_status` report, for each session, whether its transcript is fully copied and indexed, and list sessions that hooks captured with no transcript. `manage sessions` lists every session.
+- Status names other archives recorded for the same project path, and `manage history all` reads history across them without changing them.
+- Name the repository each event ran in, including work in other repositories and linked worktrees.
+- Index a forked or resumed session's inherited history once, under the session it came from.
+
 ## 0.1.10
 
 - Install as `historian@stevekinney` in Claude Code and Codex. Moving an existing installation keeps its external archive and requires moving activation to the new plugin ID.

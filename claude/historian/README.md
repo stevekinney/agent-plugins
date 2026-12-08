@@ -36,8 +36,8 @@ Run `bun install --frozen-lockfile` and `bun run build:release` to build two por
 Starting with Historian `0.1.3`, use the same `install-historian` script for a fresh portable install or an upgrade. Download it with `SHA256SUMS` and the ZIP for your host from the corresponding [GitHub release](https://github.com/stevekinney/historian/releases) into one directory, then run it from your project.
 
 ```sh
-sh /path/to/release/install-historian claude 0.1.10
-sh /path/to/release/install-historian codex 0.1.10
+sh /path/to/release/install-historian claude 0.2.0
+sh /path/to/release/install-historian codex 0.2.0
 ```
 
 The installer checks the selected ZIP's SHA-256 before extracting it and registering the local marketplace. Installed marketplace files live under `~/.local/share/historian/marketplaces/` by default. Set `HISTORIAN_INSTALL_DIRECTORY` to choose another location. Review and trust the installed Codex hooks before starting a new session.
@@ -51,8 +51,8 @@ Run `bun run verify:clean-install` to rehearse both Node installs with Bun off t
 Run `bun run build:native-release` on macOS to build platform-specific ZIPs for macOS arm64 and x64 and glibc Linux arm64 and x64. The ZIPs and their checksum list live directly under `release/`. The macOS executables are ad-hoc signed for local rehearsal. Pass `--native` to select the executable for your operating system and CPU.
 
 ```sh
-sh /path/to/release/install-historian --native claude 0.1.10
-sh /path/to/release/install-historian --native codex 0.1.10
+sh /path/to/release/install-historian --native claude 0.2.0
+sh /path/to/release/install-historian --native codex 0.2.0
 ```
 
 Run `bun run verify:clean-native-install` locally to verify checksum rejection, binary architecture, and the installed hook or MCP entry point. The credentialed `verify:release` includes this check and the live Claude gates.
@@ -85,7 +85,7 @@ The verifier makes a disposable SQLite backup and uses it as the archive for bot
 
 Run `/historian:open` in an interactive Claude Code session to open the current project's archive. **Narrative** groups claims into episodes and other activity by session. **Decisions** shows synthesized claims and deliberate proposals, decisions, experiments, outcomes, and amendments. **Timeline** shows the selected records in chronological order with worktree and session context.
 
-Choose **Filters** to narrow all three views by text, topic, worktree path, session ID, or an inclusive UTC date range. Use `YYYY-MM-DD` for dates and leave a field blank to clear it. The header identifies the archive and reports capture state, known gaps, and pending synthesis jobs. Use **Refresh** to pick up new records.
+Choose **Filters** to narrow all three views by text, topic, worktree path, session ID, or an inclusive UTC date range. Use `YYYY-MM-DD` for dates and leave a field blank to clear it. The header identifies the archive and reports capture state, the count of records, and known gaps. Use **Refresh** to pick up new records.
 
 Choose **Evidence** to see the source, author, time, and supporting records. You can follow citations and revisions in the pane. **Back** returns to the row you opened on the same page with the same filters. In the terminal, use `1` through `4` to switch views, `5` through `9` to inspect visible-page history records, and `b` to go back. If the pane is shorter than the content, use Page Up and Page Down while it has focus.
 
@@ -107,7 +107,9 @@ Record a choice with `/historian:record-history` and include its rationale or ev
 
 An interactive prompt such as “Please record this decision in Historian: Use SQLite for offline storage.” can appear as separate user-request evidence on the resulting note. Historian adds that link when Claude Code supplies a user transcript row that matches the note’s turn. The note keeps the author of the tool call, and the evidence shows who requested it.
 
-Ask `/historian:retrospective` for a narrative or `/historian:decision-map` for a graph. You can select a topic, date range, worktree, or session. The skill previews the selection and asks before writing the bundle. Images are excluded unless you request them.
+Ask `/historian:retrospective` for a narrative or `/historian:decision-map` for a graph. You can select a topic, date range, worktree, or session. The skill first reads the selected range and records the decisions it finds, then previews the selection and asks before writing the bundle. The export holds every decision, note, and image in the range with the activity they cite, and says how much uncited activity it left to the timeline and build guide. Ask for the latest records instead to get recent activity of every kind. Images are excluded unless you request them.
+
+Ask `/historian:timeline` for a chart of the project's development with its commits, pull requests, merges, notes, and failures marked. Ask `/historian:build-guide` for a step-by-step account of how it was built: one step for each request you typed, with the questions, changes, commands, and commits that followed. Ask `/historian:obstacle-review` for what slowed the work down: failures grouped by cause, commands that failed repeatedly, files reworked, interruptions, and denied actions. All three read the full record of events, cover the whole range you select, and cite event IDs that `get_event` opens. Each states what its counts mean. They make no model request: the skill writes any narrative from the export, in the session where you asked.
 
 Ask `/historian:process-retrospective` what to improve about intake, plan review, design, or code review. For example, ask which findings from the last month could have been caught earlier. The review cites observed cases, labels hypotheses and missing evidence, and proposes changes with success measures. Ask for an evidence bundle when you want to share the supporting history.
 
@@ -115,15 +117,45 @@ Open `index.html` from the returned folder for a local timeline, graph, and evid
 
 ## Manage an archive
 
-From the checkout or worktree, run `<path-to-historian-executable> manage status` to see the archive ID, current worktree, last write, observation count, and pending synthesis count. Replace `status` with `history` to print the recorded history, or with `pause` and `resume` to control writes. `purge <archive-id>` clears the matching archive and leaves it paused. Both pause and purge invalidate outstanding write tokens. A linked worktree sees these changes immediately because it uses the same archive. Status includes recorded capture gaps and pending synthesis work.
+From the checkout or worktree, run `<path-to-historian-executable> manage status` to see the archive ID, current worktree, last write, observation count, and the count of recorded decisions. Replace `status` with `history` to print the recorded history, or with `pause` and `resume` to control writes. `purge <archive-id>` clears the matching archive and leaves it paused. Both pause and purge invalidate outstanding write tokens. A linked worktree sees these changes immediately because it uses the same archive. Status includes recorded capture gaps.
+
+Status also reconciles the record session by session. `coverage` counts sessions that are complete (every transcript file copied and read into the event index), still copying, awaiting the index, or captured by hooks with no transcript in the archive, and lists up to 20 that are not complete. Run `manage sessions` for every session with its files, transcript bytes, indexed bytes and lines, event count, and hook captures. Stored tool results and workflow files are copied and never indexed, so only transcript files have to reach the index. A file of any kind whose copy is unfinished shows the session as copying. A line the host is still writing shows as awaiting the index until it ends.
+
+A project path can have more than one archive, for example after its Git identity changed. `otherArchives` in status names each other archive that recorded one of this archive's project paths, with its schema version, record count, first and last write, and `missingHere`, the number of its records this archive does not hold. Run `manage history all` to read this archive's history together with the records only those archives hold, oldest first, each labelled with its archive ID. Historian opens the other archives for reading only and never migrates or changes them. It matches on recorded paths, so an archive that holds only transcripts is not found, and one it cannot open is listed as `unreadable`.
 
 For Claude Code Mods, status also lists up to 30 recent losses with the session, event kind, source ID, and reason. Reasons cover rejected event data, unacknowledged writes, buffer overflow, and the final batch limit at shutdown. An unacknowledged batch gets one retry while the Mod is running. When space runs out, Historian keeps prompts, responses, and Git, build, and test evidence ahead of routine activity. Earlier archives recorded only a total. If the final write fails or the host exits before reporting a loss, that loss can still be missing from status.
 
-Open the Settings tab in `/historian:open` to pause or resume the archive, edit excluded paths, set the excerpt limit, or change the daily automatic synthesis allowance. Changes apply to Claude and Codex capture and to all linked worktrees using that archive. Read the same policy from either host with `manage status`.
+### Preserved transcripts
 
-Use `manage configure '{"excerptBytes":1024,"excludedPaths":["private"],"automaticRequestsPerDay":0}'` to change the policy from the command line. Exclusions apply to recorded tool paths and literal path mentions in new excerpts. Set the excerpt limit to zero to capture metadata without automatic text excerpts. New archives start with automatic synthesis off. A positive daily allowance lets the Claude Code Mod send selected redacted evidence, including eligible queued evidence, to Claude. Existing archives keep their previous allowance. Use `manage decisions` to inspect accepted claims and their citations.
+Historian keeps a complete copy of each recorded session's host transcript under `transcripts/` in the project archive, including subagent transcripts, stored tool results, and workflow files. It stores new bytes when a session starts, about once a minute while turns complete, and when the session ends. A session that ends before its last bytes are stored catches up when the next session starts in that project. The Codex and classic Claude Code hooks preserve the file their hook input names. `manage status` reports the preserved sessions, files, and bytes, and how many files are still incomplete.
 
-Use `manage authorize-synthesis <requests>` to set today’s extra model-request allowance for jobs already queued. The worker spends the automatic allowance first and reserves classification and completion separately. Run the command with `0` to revoke the unused extra allowance. Pause suspends processing, and the grant expires at local midnight. `manage status` reports both allowances and uncertain attempts, while `manage decisions` shows the exact source IDs and time range used for each result.
+To import sessions that ran before Historian was installed, name the host's transcript folder for the project. Claude Code keeps one folder for each project.
+
+```sh
+<path-to-historian-executable> manage backfill <transcript-directory>
+```
+
+Codex keeps every project's sessions together, nested by date, and moves finished ones to a second folder. Name both folders and add `codex`. Historian reads the first line of each session file for the directory it ran in and keeps only sessions that ran in this project: a path the archive has recorded, a worktree the repository lists now, or a directory inside one of those. It reports how many sessions it left alone as `otherProjects`. It reads compressed session files, keeps an agent's file with the session that spawned it, and keeps an agent whose session is in neither folder as a session of its own.
+
+```sh
+<path-to-historian-executable> manage backfill ~/.codex/sessions ~/.codex/archived_sessions codex
+```
+
+A backfilled session takes the ID its hooks recorded it under, so `manage sessions` shows its transcript and its captures as one session. A Codex session that ran in a worktree which no longer exists and was never recorded is not imported.
+
+Historian reads the preserved transcripts into an event index: one event for each prompt, reply, command, edit, commit, pull request, question and answer, subagent, and failure, with the directory and branch where it happened. The index updates whenever new bytes are stored. `manage index rebuild` discards it and reads every preserved transcript again, and `manage status` reports the indexed events and failures.
+
+`search_events` searches the index by words and by what an event is: its kind, actor, tool, outcome, repository, directory, branch, agent, session, and time. It returns up to 500 matches a call and a `next` value that continues from the last one, so a long history can be read to its end. `get_event` returns one event in full, with its output, the events it produced, and the transcript line it came from. Both redact credentials and excluded paths in what they return. The stored copy stays verbatim.
+
+An event's repository is the Git repository its directory belonged to when the event was first indexed. Linked worktrees resolve to the repository they belong to. A directory that no longer exists when an older session is imported has no repository, unless it sat inside one. A forked or resumed session's file starts with a copy of its parent's lines. Those events are indexed once, under the parent.
+
+The preserved copy is verbatim. See the [privacy notes](./PRIVACY.md) before backing up or sharing an archive directory. Pause stops preservation, and purge removes the preserved files.
+
+Open the Settings tab in `/historian:open` to pause or resume the archive, edit excluded paths, or set the excerpt limit. Changes apply to Claude and Codex capture and to all linked worktrees using that archive. Read the same policy from either host with `manage status`.
+
+Use `manage configure '{"excerptBytes":1024,"excludedPaths":["private"]}'` to change the policy from the command line. Exclusions apply to recorded tool paths and literal path mentions in new excerpts. Set the excerpt limit to zero to capture metadata without automatic text excerpts.
+
+Historian sends no model request. Decisions are recorded when you ask for a retrospective or decision map: the session you ask in reads the selected range and submits what it finds, and Historian accepts a decision only when every quote matches its source word for word. Use `manage decisions` to inspect accepted claims with the exact source IDs and time range behind each one. Earlier releases recorded decisions in the background against a daily allowance. That queue, the `automaticRequestsPerDay` setting, and `manage authorize-synthesis` are removed, and decisions already recorded are kept.
 
 For an owner-authored amendment, run the companion with `manage correct <record-id>` and supply a JSON object on standard input with `text` and, optionally, `rationale` or `evidenceIds`. Historian keeps the original and every amendment. The latest owner amendment supplies the active wording when one exists, including after a later model amendment.
 
@@ -133,9 +165,12 @@ Launch the built or installed `dist/historian` with arguments `serve owner` usin
 
 | Task | Tool |
 | --- | --- |
-| Check capture coverage | `get_status` returns policy, pending synthesis, and recent capture sessions. |
+| Check capture coverage | `get_status` returns policy, recorded decisions, and recent capture sessions. |
+| Read the full record | `search_events` finds prompts, replies, commands, edits, commits, questions, subagents, and failures. `get_event` opens one. |
 | Read evidence | `search_history` accepts project scope filters. Pass the same filters to `get_history` when opening a citation. |
+| Record decisions | `record_decisions` accepts the decisions a session found, each citing an event or record with an exact quote. An invalid citation rejects the call. |
 | Record evidence | `record_note` and `save_image` preserve manual owner provenance. Images can use a project-relative path or base64 bytes. |
+| Export a timeline, guide, or obstacle review | `generate_artifact` with `kind: timeline`, `guide`, or `obstacles` reads the event index over `from`, `to`, `session`, `repository`, and `branch`. |
 | Generate or open an export | `generate_artifact` writes under the archive's `exports/` directory. Pass `open: true` to request the local browser opener. Pass `snapshot` with its manifest ID to replay a frozen bundle. |
 | Review past work | `list_process_experiments` returns measures and outcome IDs. Use `record_process_review` to save findings and `manage_process_review` to list, read, save an experiment, or record an outcome. |
 | Read usage after a session | `get_usage` accepts `session` and a half-open epoch-millisecond window `from` and `to`. Use the native Claude session ID or a Codex ID prefixed with `codex:`. |
