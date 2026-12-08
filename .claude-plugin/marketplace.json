@@ -33,7 +33,7 @@
       },
       "repository": "https://github.com/stevekinney/loupe",
       "source": "./plugins/loupe",
-      "description": "Interface quality rules and checks for coding agents: 263 known UI defects, each with its fix and one check with an exact pass condition."
+      "description": "Design guidance, interface rules and visual verification for coding agents: a design step before building, 276 known UI defects each with its fix and check, and screenshots of every state reviewed before the work is called done."
     },
     {
       "name": "brain-jar",

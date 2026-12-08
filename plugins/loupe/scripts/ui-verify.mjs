@@ -117,7 +117,10 @@ function coverageGaps(options) {
     gaps.push("The dark theme was not captured.");
   if (!options.themes.includes("light"))
     gaps.push("The light theme was not captured.");
-  gaps.push("Hover, pressed, focus-visible and drag states are not in still captures; only probes that script them cover them.");
+  const stepped = options.steppedPages ?? [];
+  gaps.push(stepped.length ? `Interactive states (hover, pressed, focus-visible, open menus and dialogs, drag) were captured only for the pages with steps: ${stepped.join(", ")}.` : "Hover, pressed, focus-visible, open-menu, open-dialog and drag states were not captured: no page was given a --step. Only probes that script them cover them.");
+  if (stepped.length && options.probesSelected)
+    gaps.push(`On ${stepped.join(", ")}, probes ran after the page's steps. A probe that reloads or navigates the page itself measured it before them.`);
   gaps.push("States other than the pages listed (empty, loading, error, very long content) were not captured unless listed as their own page.");
   if (!options.probesSelected)
     gaps.push("Rendered-measurement and interaction rules: no probes were selected (pass --category or --rules).");
@@ -134,6 +137,9 @@ function assessReadiness(record, ledger) {
       blockers.push(`${cell.id}: the capture is blank.`);
     if (cell.readiness && !cell.readiness.visible)
       blockers.push(`${cell.id}: expected state never became visible (${cell.readiness.selector}).`);
+    for (const step of cell.steps ?? [])
+      if (!step.ok)
+        blockers.push(`${cell.id}: step "${step.action}" failed, so the capture is not the named state: ${step.error ?? "no detail"}`);
     if (cell.status !== null && (cell.status < 200 || cell.status >= 400))
       blockers.push(`${cell.id}: the page answered HTTP ${cell.status}.`);
     for (const error of cell.pageErrors)
@@ -184,9 +190,14 @@ function assessReadiness(record, ledger) {
   for (const [origin, listener] of Object.entries(record.environment.listeners))
     if (!listener.checked)
       notVerified.push(`Which checkout serves ${origin}: ${listener.reason}`);
-  for (const cell of record.cells)
+  for (const cell of record.cells) {
     if (cell.unsettled)
       notVerified.push(`${cell.id}: the DOM was still changing when it was captured.`);
+    if (cell.viewportOnly)
+      notVerified.push(`${cell.id}: a modal was open, so only the viewport was captured; the page behind it and any part of the modal below the fold were not.`);
+    if (cell.slicesTruncated)
+      notVerified.push(`${cell.id}: the page runs past the last slice; the rest is only in the scaled-down full-page capture.`);
+  }
   return {
     ready: blockers.length === 0,
     blockers,
@@ -212,10 +223,18 @@ function renderReport(record, readiness, ledger, comparisons = []) {
     "| --- | --- | --- | --- |",
     ...record.cells.map((cell) => {
       const verdict = ledger.verdicts[cell.id];
-      return `| ${cell.id} | ${verdict?.result ?? "unjudged"} | ${(verdict?.note ?? "").replaceAll("|", "\\|")} | ${cell.capture} (sha256 ${cell.sha256.slice(0, 12)}) |`;
+      const slices = cell.slices?.length ? `, ${cell.slices.length} slices` : "";
+      return `| ${cell.id} | ${verdict?.result ?? "unjudged"} | ${(verdict?.note ?? "").replaceAll("|", "\\|")} | ${cell.capture} (sha256 ${cell.sha256.slice(0, 12)}${slices}) |`;
     }),
     ""
   ];
+  const stepped = record.cells.filter((cell) => cell.steps?.length);
+  if (stepped.length) {
+    lines.push("## Steps", "");
+    for (const cell of stepped)
+      lines.push(`- ${cell.id}: ${(cell.steps ?? []).map((step) => `\`${step.action}\`${step.ok ? "" : " (failed)"}`).join(", then ")}`);
+    lines.push("");
+  }
   if (Object.keys(record.requiredProbes ?? {}).length) {
     lines.push("## Required probes", "");
     for (const [page, ids] of Object.entries(record.requiredProbes ?? {}))
@@ -244,8 +263,116 @@ function renderReport(record, readiness, ledger, comparisons = []) {
 `);
 }
 
+// src/verify/steps.ts
+var stepKinds = ["click", "hover", "focus", "fill", "press", "wait"];
+var stepTimeout = 5000;
+function selectorEnd(rest) {
+  let depth = 0;
+  let quote = "";
+  for (let index = 0;index < rest.length; index += 1) {
+    const character = rest[index];
+    if (quote) {
+      if (character === "\\")
+        index += 1;
+      else if (character === quote)
+        quote = "";
+    } else if (character === '"' || character === "'")
+      quote = character;
+    else if (character === "[")
+      depth += 1;
+    else if (character === "]")
+      depth = Math.max(0, depth - 1);
+    else if (character === "=" && depth === 0)
+      return index;
+  }
+  return -1;
+}
+function parseStep(action) {
+  const split = action.indexOf(":");
+  const kind = action.slice(0, split);
+  const rest = action.slice(split + 1).trim();
+  if (split < 1 || !stepKinds.includes(kind) || !rest)
+    throw new Error(`A step is one of ${stepKinds.join(", ")} followed by a colon and its target, got "${action}"`);
+  if (kind === "press")
+    return { kind, key: rest };
+  if (kind === "fill") {
+    const equals = selectorEnd(rest);
+    if (equals < 1)
+      throw new Error(`fill needs <selector>=<value>, got "${action}"`);
+    return {
+      kind,
+      selector: rest.slice(0, equals).trim(),
+      value: rest.slice(equals + 1)
+    };
+  }
+  return { kind, selector: rest };
+}
+function parseSteps(entries, pageNames) {
+  const steps = new Map;
+  for (const entry of entries) {
+    const split = entry.indexOf("=");
+    const name = entry.slice(0, split);
+    const action = entry.slice(split + 1).trim();
+    if (split < 1 || !pageNames.includes(name))
+      throw new Error(`--step needs <page>=<action> for a named page, got "${entry}"`);
+    steps.set(name, [
+      ...steps.get(name) ?? [],
+      { action, step: parseStep(action) }
+    ]);
+  }
+  return steps;
+}
+async function runStep(page, step) {
+  if (step.kind === "press")
+    return page.keyboard.press(step.key);
+  const target = page.locator(step.selector).first();
+  switch (step.kind) {
+    case "click":
+      return target.click({ timeout: stepTimeout });
+    case "hover":
+      return target.hover({ timeout: stepTimeout });
+    case "focus":
+      await page.keyboard.press("Shift");
+      return target.focus({ timeout: stepTimeout });
+    case "fill":
+      return target.fill(step.value, { timeout: stepTimeout });
+    case "wait":
+      return target.waitFor({ state: "visible", timeout: stepTimeout });
+  }
+}
+async function runSteps(page, steps) {
+  const outcomes = [];
+  for (const { action, step } of steps) {
+    const error = await runStep(page, step).then(() => null, (failure) => failure.message.split(`
+`)[0] ?? "failed");
+    outcomes.push(error === null ? { action, ok: true } : { action, ok: false, error });
+    if (error !== null)
+      break;
+  }
+  return outcomes;
+}
+
 // src/verify/capture-cell.ts
 var captureHeight = 900;
+var sliceOverlap = 100;
+var maximumSlices = 12;
+async function isModalOpen(tab) {
+  return tab.evaluate(() => [...document.querySelectorAll('dialog:modal, [aria-modal="true"]')].some((element) => {
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && getComputedStyle(element).visibility !== "hidden";
+  }));
+}
+function sliceTops(pageHeight) {
+  if (pageHeight <= captureHeight)
+    return [];
+  const tops = [];
+  for (let top = 0;top < pageHeight; top += captureHeight - sliceOverlap) {
+    tops.push(Math.max(0, Math.min(top, pageHeight - captureHeight)));
+    if (top + captureHeight >= pageHeight)
+      break;
+  }
+  return tops;
+}
 async function captureCell(browser, folder, page, width, theme) {
   const id = cellId(page.name, width, theme);
   const context = await browser.newContext({
@@ -263,6 +390,7 @@ async function captureCell(browser, folder, page, width, theme) {
   });
   try {
     const response = await tab.goto(page.url, { waitUntil: "load" });
+    const steps = page.steps?.length ? await runSteps(tab, page.steps) : undefined;
     const readiness = page.readySelector === undefined ? undefined : {
       selector: page.readySelector,
       visible: await waitForExpectedState(tab, page.readySelector)
@@ -282,13 +410,28 @@ async function captureCell(browser, folder, page, width, theme) {
         characterData: true
       });
     }), undefined, { timeout: 5000 }).then(() => true).catch(() => false);
+    const modalOpen = await isModalOpen(tab);
     const image = await tab.screenshot({
-      fullPage: true,
+      fullPage: !modalOpen,
       animations: "disabled",
       caret: "hide"
     });
     const capture = join("captures", `${id}.png`);
     writeFileSync(join(folder, capture), image);
+    const pageHeight = await tab.evaluate(() => document.documentElement.scrollHeight);
+    const tops = modalOpen ? [] : sliceTops(pageHeight);
+    const slices = [];
+    for (const [index, top] of tops.slice(0, maximumSlices).entries()) {
+      const slice = await tab.screenshot({
+        fullPage: true,
+        clip: { x: 0, y: top, width, height: captureHeight },
+        animations: "disabled",
+        caret: "hide"
+      });
+      const path = join("captures", `${id}.slice-${String(index + 1).padStart(2, "0")}.png`);
+      writeFileSync(join(folder, path), slice);
+      slices.push({ capture: path, top, sha256: createHash("sha256").update(slice).digest("hex") });
+    }
     const blank = await tab.evaluate(() => {
       const visible = (element) => {
         const rect = element.getBoundingClientRect();
@@ -315,7 +458,11 @@ async function captureCell(browser, folder, page, width, theme) {
       blank,
       pageErrors,
       unsettled: !settled,
-      ...readiness === undefined ? {} : { readiness }
+      ...readiness === undefined ? {} : { readiness },
+      ...steps === undefined ? {} : { steps },
+      ...modalOpen ? { viewportOnly: true } : {},
+      ...slices.length ? { slices } : {},
+      ...tops.length > maximumSlices ? { slicesTruncated: true } : {}
     };
   } finally {
     await context.close();
@@ -326,8 +473,8 @@ var plugin_default = {
   name: "loupe",
   displayName: "Loupe",
   icon: "./assets/icon.png",
-  version: "0.7.4",
-  description: "Interface quality rules and checks for coding agents: 263 known UI defects, each with its fix and one check with an exact pass condition.",
+  version: "0.8.0",
+  description: "Design guidance, interface rules and visual verification for coding agents: a design step before building, 276 known UI defects each with its fix and check, and screenshots of every state reviewed before the work is called done.",
   author: { name: "Lost Gradient", url: "https://github.com/stevekinney" },
   homepage: "https://github.com/stevekinney/loupe",
   repository: "https://github.com/stevekinney/loupe",
@@ -1472,7 +1619,7 @@ var defects_default = [
     category: "navigation",
     title: "A selected tab you can barely pick out",
     why: "A faint background shift is the only difference between the selected tab and the rest.",
-    fix: "Give the selected tab a strong indicator: weight, color, and an underline.",
+    fix: "Give the selected tab a strong indicator that doesn't change its size: color plus an underline or bottom border in space every tab already reserves.",
     detection: {
       tier: "dom",
       check: 'For each [role=tablist], assert exactly one tab has aria-selected="true". Compare computed styles of the selected tab against its siblings and measure the contrast of the selected indicator.',
@@ -4231,6 +4378,191 @@ var defects_default = [
       check: "Load the site in a fresh context, find the Accept all and Reject all controls on the first banner view, and count clicks needed to reach each stored choice. Compare their computed font-size and getBoundingClientRect heights.",
       threshold: "Both controls are visible on the first banner layer, each completes its choice in exactly 1 click, computed font-size is equal and bounding-box heights differ by <=1 CSS px, and after Reject all no non-essential cookies are set. This mirrors regulator guidance that refusing must be as easy as accepting.",
       question: null,
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-264",
+    category: "color",
+    title: "A field outline too faint to see",
+    why: "The text field's border is a pale gray on a near-white page, so nothing shows where to click. The checkbox's tick is just as faint.",
+    fix: "Give each control's edge, icon and checked mark at least 3:1 contrast against what sits behind it.",
+    detection: {
+      tier: "dom",
+      check: "For every enabled text field, select, textarea and custom checkbox, radio or switch, compute the contrast of its border, outline, shadow and fill against the surface behind it. An icon or a checked mark inside a control that has no text of its own is not measured: judge it by eye against the same 3:1.",
+      threshold: "Each control has a border, outline, shadow or fill with contrast >= 3:1 against the surface behind it (WCAG 1.4.11 Non-text Contrast). Disabled controls are exempt.",
+      question: null,
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-265",
+    category: "display",
+    title: "Content that never appears with reduced motion",
+    why: "The card starts at opacity: 0 and fades in. With reduced motion on, the fade is switched off and the card stays invisible.",
+    fix: "Make the visible state the default, and add the entry animation only inside prefers-reduced-motion: no-preference.",
+    detection: {
+      tier: "dom",
+      check: "Load the page, let every finite animation finish, and record the opacity of each element that holds text or an image, multiplied through its ancestors. Emulate `prefers-reduced-motion: reduce`, let animations finish again, and read the same elements.",
+      threshold: "Zero elements whose opacity is above 0 with no motion preference and 0 under `prefers-reduced-motion: reduce`.",
+      question: null,
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-266",
+    category: "a11y",
+    title: "A button whose spoken name isn't its label",
+    why: "The button reads “Send” but its aria-label is “Submit form”, so someone using voice control says “Click Send” and nothing happens.",
+    fix: "Start the accessible name with the visible text, word for word. Put any extra context after it, or drop the aria-label.",
+    detection: {
+      tier: "a11y-engine",
+      check: "Run axe-core on every page and state restricted to the rule `label-content-name-mismatch`, and fail on any violation.",
+      threshold: "Zero `label-content-name-mismatch` violations: every control labelled by its content has its visible text, unchanged, inside its accessible name (WCAG 2.5.3 Label in Name).",
+      question: null,
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-267",
+    category: "a11y",
+    title: "A page with no title or language",
+    why: "The tab shows a bare URL, and a screen reader reads the page in the wrong accent, because the document has no title and no lang.",
+    fix: "Give every page a title that names it, unique part first, and set lang on the html element.",
+    detection: {
+      tier: "a11y-engine",
+      check: "Run axe-core on every route restricted to the rules `document-title`, `html-has-lang` and `html-lang-valid`. In a single-page app, also move between two routes and read `document.title` after each.",
+      threshold: "Zero violations of `document-title`, `html-has-lang` and `html-lang-valid` (WCAG 2.4.2 Page Titled; 3.1.1 Language of Page), and `document.title` differs between two different routes.",
+      question: null,
+      alternatives: [
+        "eslint-plugin-jsx-a11y: html-has-lang",
+        "eslint-plugin-jsx-a11y: lang"
+      ]
+    }
+  },
+  {
+    id: "UI-268",
+    category: "focus",
+    title: "A visible button hidden from screen readers",
+    why: 'The toolbar carries aria-hidden="true" but its buttons still take focus, so a screen reader user tabs onto a control that is announced as nothing.',
+    fix: "Take aria-hidden off anything that holds a focusable control. To hide a region for real, use hidden or inert, which also remove it from the tab order.",
+    detection: {
+      tier: "a11y-engine",
+      check: "Run axe-core on every page and state restricted to the rule `aria-hidden-focus`, and fail on any violation.",
+      threshold: 'Zero `aria-hidden-focus` violations: no element with `aria-hidden="true"` is focusable or contains a focusable element (WCAG 4.1.2 Name, Role, Value).',
+      question: null,
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-269",
+    category: "i18n",
+    title: "Enter sends a half-typed message",
+    why: "Someone typing Japanese presses Enter to confirm a word, and the chat box sends the unfinished message, because the keydown handler treats every Enter as send.",
+    fix: "Return early from the Enter handler while event.isComposing is true, so the Enter that confirms a word only confirms it.",
+    detection: {
+      tier: "static",
+      check: 'Grep application source for `keydown` and `keyup` handlers that act on Enter (`key === "Enter"`, `code === "Enter"`, `keyCode === 13`, `which === 13`). Read each one and fail any that submits, sends or searches without first checking `isComposing`.',
+      threshold: "Zero Enter handlers on a text input, textarea or contenteditable that act without an `isComposing` check (optionally with `keyCode === 229` for older Safari) before the action. Handlers that need Ctrl or Cmd with Enter are exempt.",
+      question: null,
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-270",
+    category: "focus",
+    title: "A scrolling box the keyboard can't scroll",
+    why: "The code block scrolls sideways, but nothing in it takes focus, so a keyboard user can't reach it to scroll and never sees the end of the line.",
+    fix: 'Put tabindex="0" on the scrolling element and give it a role and an accessible name, so it can be focused and scrolled with the arrow keys.',
+    detection: {
+      tier: "a11y-engine",
+      check: "Run axe-core on every page and state restricted to the rule `scrollable-region-focusable`, and fail on any violation.",
+      threshold: "Zero `scrollable-region-focusable` violations: every element that scrolls its own content is focusable or contains a focusable element (WCAG 2.1.1 Keyboard).",
+      question: null,
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-271",
+    category: "touch",
+    title: "Information you need, shown only on hover",
+    why: "The order cutoff appears only in a tooltip on the delivery date. A phone has no hover, so there it can't be read at all.",
+    fix: "Put what people need on the page. For detail most people can skip, add a small info button that opens on tap, click and Enter.",
+    detection: {
+      tier: "judgment",
+      check: 'Narrow where to look with a static grep for `title=` attributes, `role="tooltip"`, `popover="hint"` and `:hover` rules that reveal text. For each one, read what the hover shows and where else that text appears.',
+      threshold: null,
+      question: "Leaving aside tooltips that only name an icon button or give the full text of a truncated value, can a person with no hover (a phone, or a keyboard) still read everything they need to finish the task?",
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-272",
+    category: "formmech",
+    title: "A required field marked wrong before you touch it",
+    why: "The form loads with the empty Email field already set to aria-invalid, so a screen reader says “invalid entry” before the person has typed anything.",
+    fix: 'Keep aria-invalid="false" until the person has left the field or tried to submit, then set it to match the error shown.',
+    detection: {
+      tier: "behavior",
+      check: "Open the form in a fresh page with a GET, without typing, focusing or submitting anything, and read `aria-invalid` on every enabled input, select and textarea whose value is empty.",
+      threshold: 'Zero empty, untouched controls with `aria-invalid="true"` on a fresh load. A value the server rejected and sent back filled in and marked invalid is fine.',
+      question: null,
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-273",
+    category: "formmech",
+    title: "A failed submit leaves focus on the button",
+    why: "The email is wrong, but focus stays on Create account. A keyboard or screen reader user hears nothing and has to hunt back up the form for the error.",
+    fix: "After a failed submit, move focus to the first invalid field, or to an error summary that links to each one.",
+    detection: {
+      tier: "behavior",
+      check: "Fill the form, make one field invalid, focus the submit button and submit. Wait for validation to finish, then read `document.activeElement`.",
+      threshold: 'After the failed submit, `document.activeElement` is the first invalid field in DOM order, or an error summary (a focused element that is not a form control, or one inside `role="alert"`). It is not the submit button or `body`.',
+      question: null,
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-274",
+    category: "type",
+    title: "A label that breaks in the middle of a word",
+    why: "The label column is narrower than its longest word, so “Organization” is cut partway and finishes on the next line.",
+    fix: "Size the label column to its longest word (max-content, or a wider minimum), or stack the label above the value. Keep overflow-wrap: anywhere off labels.",
+    detection: {
+      tier: "dom",
+      check: "For each label in a label-and-value row (dt, th, label, legend, or the left cell of a two-cell row), take every ordinary word, read its Range client rects, and count the rendered lines they fall on. Skip text in code, kbd, samp and pre, any word that is not all letters or has a lowercase-to-uppercase step, and scripts written without spaces between words (Chinese, Japanese, Korean, Thai).",
+      threshold: "Every ordinary word in a label sits on one rendered line. Text hyphenated on purpose (`hyphens: auto`, or a soft hyphen in the word) is exempt.",
+      question: null,
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-275",
+    category: "type",
+    title: "A column so narrow it fits one word a line",
+    why: "A wide button takes most of the row, so the sentence beside it is squeezed into a strip that fits one word on each line.",
+    fix: "Give the text the width: stack the row, let the neighbour drop below, or set a min-width on the text so it wraps before it is squeezed.",
+    detection: {
+      tier: "dom",
+      check: "For each block of running text, group its ordinary words by rendered line using Range client rects, and count the lines that hold exactly one word. Skip text in code, kbd, samp and pre, words that are not all letters or have a lowercase-to-uppercase step, scripts written without spaces between words (Chinese, Japanese, Korean, Thai), and blocks whose lines are set by `<br>` or preformatted white space.",
+      threshold: "No block of text with 4 or more rendered lines has 75% or more of them holding exactly one ordinary word.",
+      question: null,
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-276",
+    category: "overflow",
+    title: "A file path cut in the middle of a name",
+    why: "word-break: break-all wraps the path wherever the line runs out, so “navigation” is split in two and the path is hard to read back.",
+    fix: "Offer breaks only after separators: put a <wbr> after each slash, dot, hyphen and underscore. Keep overflow-wrap: anywhere as the last resort for one name longer than the line, and drop break-all.",
+    detection: {
+      tier: "judgment",
+      check: "Narrow where to look with a static grep for `word-break: break-all` and `overflow-wrap: anywhere` on code, kbd, samp and any element that holds a path, URL, command or identifier. View each one at 320px and inside its narrowest container.",
+      threshold: null,
+      question: "Where a path, URL, command or identifier wraps, does every line end right after a slash, dot, hyphen or underscore, and never in the middle of a name that would have fit on one line?",
       alternatives: []
     }
   }
@@ -7480,6 +7812,128 @@ var probes4 = [
       });
       return verdict3(out.findings, out.seen, "control");
     }
+  },
+  {
+    id: "UI-264",
+    tier: "dom",
+    calibration: { representable: true },
+    async run({ scope }) {
+      const out = await scope.evaluate((root) => {
+        const findings = [];
+        let seen = 0;
+        const swatch = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+        const parse = (css) => {
+          if (!swatch)
+            return null;
+          swatch.clearRect(0, 0, 1, 1);
+          swatch.fillStyle = "rgba(0, 0, 0, 0)";
+          swatch.fillStyle = css;
+          swatch.fillRect(0, 0, 1, 1);
+          const [r = 0, g = 0, b = 0, a = 0] = swatch.getImageData(0, 0, 1, 1).data;
+          return { rgb: [r, g, b], alpha: a / 255 };
+        };
+        const luminance = (rgb) => {
+          const [r = 0, g = 0, b = 0] = rgb.map((value) => {
+            const channel = value / 255;
+            return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+          });
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        };
+        const contrast = (a, b) => {
+          const [high = 0, low = 0] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+          return (high + 0.05) / (low + 0.05);
+        };
+        const blend = (top, under) => top.rgb.map((value, index) => value * top.alpha + (under[index] ?? 255) * (1 - top.alpha));
+        const backdrop = (element) => {
+          if (!element)
+            return [255, 255, 255];
+          const fill = parse(getComputedStyle(element).backgroundColor);
+          if (!fill || fill.alpha === 0)
+            return backdrop(element.parentElement);
+          if (fill.alpha > 0.99)
+            return fill.rgb;
+          return blend(fill, backdrop(element.parentElement));
+        };
+        const name = (element) => `${element.tagName.toLowerCase()}${element.id ? `#${element.id}` : ""}${element.getAttribute("role") ? `[role=${element.getAttribute("role")}]` : ""}`;
+        const shown = (element) => {
+          const rect = element.getBoundingClientRect();
+          return element.checkVisibility({ visibilityProperty: true }) && rect.width > 1 && rect.height > 1;
+        };
+        const off = (element) => element.matches(":disabled") || element.getAttribute("aria-disabled") === "true";
+        const shadowColors = (value) => {
+          if (value === "none")
+            return [];
+          const colorPattern = /(?:rgba?|hsla?|color|oklch|oklab|lab|lch|hwb)\([^)]*\)|#[0-9a-f]{3,8}\b/i;
+          const colors = [];
+          for (const shadow of value.split(/,(?![^(]*\))/)) {
+            const color = shadow.match(colorPattern)?.[0];
+            if (!color)
+              continue;
+            const lengths = (shadow.replace(colorPattern, "").match(/-?[\d.]+px/g) ?? []).map(parseFloat);
+            if (lengths.some((length) => length !== 0))
+              colors.push(color);
+          }
+          return colors;
+        };
+        const edges = (box, surface) => {
+          const style = getComputedStyle(box);
+          let opacity = parseFloat(style.opacity);
+          for (let node = box.parentElement;node; node = node.parentElement) {
+            const fill = parse(getComputedStyle(node).backgroundColor);
+            if (fill && fill.alpha > 0)
+              break;
+            opacity *= parseFloat(getComputedStyle(node).opacity);
+          }
+          const fill = parse(style.backgroundColor);
+          const filled = fill && fill.alpha > 0 ? blend(fill, surface) : surface;
+          const underBorder = style.backgroundClip.startsWith("border-box") ? filled : surface;
+          const paints = [];
+          for (const side of ["Top", "Right", "Bottom", "Left"]) {
+            if (parseFloat(style[`border${side}Width`]) > 0 && !["none", "hidden"].includes(style[`border${side}Style`]))
+              paints.push({ color: style[`border${side}Color`], over: underBorder });
+          }
+          if (parseFloat(style.outlineWidth) > 0 && style.outlineStyle !== "none")
+            paints.push({ color: style.outlineColor, over: surface });
+          for (const color of shadowColors(style.boxShadow))
+            paints.push({ color, over: surface });
+          paints.push({ color: style.backgroundColor, over: surface });
+          return paints.flatMap(({ color, over }) => {
+            const parsed = parse(color);
+            if (!parsed || parsed.alpha === 0)
+              return [];
+            return [contrast(blend({ rgb: blend(parsed, over), alpha: opacity }, surface), surface)];
+          });
+        };
+        const fieldSelector = "input:not([type=hidden], [type=checkbox], [type=radio], [type=range], [type=file], [type=color], [type=submit], [type=button], [type=reset], [type=image]), select, textarea, [role=textbox], [role=combobox], [role=checkbox], [role=radio], [role=switch]";
+        const fields = [
+          ...root.querySelectorAll(fieldSelector)
+        ].filter((element) => shown(element) && !off(element));
+        for (const field of fields) {
+          seen++;
+          let box = field;
+          let ratios = edges(box, backdrop(box.parentElement));
+          const fieldRect = field.getBoundingClientRect();
+          for (let depth = 0;Math.max(0, ...ratios) < 3 && depth < 3; depth++) {
+            const wrapper = box.parentElement;
+            if (!wrapper || wrapper === root)
+              break;
+            const rect = wrapper.getBoundingClientRect();
+            if (wrapper.querySelectorAll(fieldSelector).length !== 1 || rect.height > fieldRect.height + 24 || rect.width > fieldRect.width * 2)
+              break;
+            box = wrapper;
+            ratios = [...ratios, ...edges(box, backdrop(box.parentElement))];
+          }
+          const best = Math.max(0, ...ratios);
+          if (best < 3)
+            findings.push({
+              message: ratios.length === 0 ? `${name(field)} has no border, outline or fill to mark its edge; minimum 3:1 against the surface behind it` : `${name(field)}: strongest edge contrast ${best.toFixed(2)}:1 against the surface behind it, minimum 3:1`,
+              element: name(field)
+            });
+        }
+        return { findings, seen };
+      });
+      return verdict3(out.findings, out.seen, "field");
+    }
   }
 ];
 
@@ -10081,6 +10535,84 @@ var probes8 = [
         };
       return done2(result.findings);
     }
+  },
+  {
+    id: "UI-265",
+    tier: "dom",
+    calibration: {
+      representable: false,
+      reason: "The catalog picture is taken with motion allowed and every animation finished, so a live entry animation would look the same on both stages; the specimen draws the result instead, and the page pair holds the real animation."
+    },
+    async run({ page, scope }) {
+      const read = (phase) => scope.evaluate(async (root, which) => {
+        for (const animation of root.getAnimations({ subtree: true })) {
+          try {
+            animation.finish();
+          } catch {}
+        }
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        const effective = (element) => {
+          let opacity = 1;
+          for (let node = element;node; node = node.parentElement)
+            opacity *= parseFloat(getComputedStyle(node).opacity);
+          return opacity;
+        };
+        const label = (element) => `${element.tagName.toLowerCase()}${element.id ? `#${element.id}` : ""}${typeof element.className === "string" && element.className ? `.${element.className.trim().split(/\s+/).join(".")}` : ""}`;
+        if (which === "before") {
+          let marked = 0;
+          for (const element of root.querySelectorAll("*")) {
+            if (marked >= 2000)
+              break;
+            if (element.closest("script, style, template"))
+              continue;
+            const holdsContent = element.matches("img, svg, canvas, video, picture") || [...element.childNodes].some((child) => child.nodeType === Node.TEXT_NODE && (child.textContent ?? "").trim() !== "");
+            if (!holdsContent || !element.checkVisibility({ visibilityProperty: true }))
+              continue;
+            if (effective(element) <= 0.01)
+              continue;
+            element.setAttribute("data-loupe-shown", "");
+            marked++;
+          }
+          return { seen: marked, gone: [] };
+        }
+        const culprits = new Set;
+        const shown = [...root.querySelectorAll("[data-loupe-shown]")];
+        for (const element of shown) {
+          element.removeAttribute("data-loupe-shown");
+          if (!element.isConnected || effective(element) > 0.01)
+            continue;
+          for (let node = element;node; node = node.parentElement)
+            if (parseFloat(getComputedStyle(node).opacity) <= 0.01) {
+              culprits.add(node);
+              break;
+            }
+        }
+        return { seen: shown.length, gone: [...culprits].map(label) };
+      }, phase);
+      await page.emulateMedia({ reducedMotion: "no-preference" });
+      try {
+        const before = await read("before");
+        await page.emulateMedia({ reducedMotion: "reduce" });
+        const after = await read("after");
+        if (before.seen === 0)
+          return {
+            status: "not-applicable",
+            reason: "No visible text or images in scope."
+          };
+        return done2(after.gone.map((element) => ({
+          message: "opacity is above 0 with no motion preference and 0 under prefers-reduced-motion: reduce, so its content never appears",
+          element
+        })));
+      } finally {
+        await page.emulateMedia({ reducedMotion: null });
+        await scope.evaluate((root) => {
+          for (const element of root.querySelectorAll("[data-loupe-shown]"))
+            element.removeAttribute("data-loupe-shown");
+        }).catch(() => {
+          return;
+        });
+      }
+    }
   }
 ];
 
@@ -10177,7 +10709,7 @@ var probes9 = [
           for (const table of root.querySelectorAll("table")) {
             const rows = [...table.querySelectorAll("tbody tr")];
             const blank = rows.every((row) => !row.textContent?.trim());
-            if (table.querySelector("th") && blank)
+            if (table.querySelector("th") && blank && table.checkVisibility())
               containers.add(table);
           }
           const findings = [];
@@ -11735,7 +12267,7 @@ async function formExperiment(scope, task) {
       const required = inputs.find((control) => control.required || control.getAttribute("aria-required") === "true");
       return required ? { control: required, blank: true } : undefined;
     };
-    const submit = async (form) => {
+    const submit = async (form, fromButton = false) => {
       let reached = null;
       const guard = (event) => {
         reached = { prevented: event.defaultPrevented };
@@ -11743,8 +12275,19 @@ async function formExperiment(scope, task) {
       };
       window.addEventListener("submit", guard);
       try {
-        form.requestSubmit();
-        await settle();
+        const button = fromButton ? [
+          ...form.querySelectorAll("button:not([type]), button[type=submit], input[type=submit]")
+        ].find((candidate) => visible(candidate) && !candidate.disabled) : undefined;
+        if (button) {
+          button.focus();
+          button.click();
+          await settle();
+          for (let wait = 0;wait < 12 && document.activeElement === button; wait++)
+            await settle();
+        } else {
+          form.requestSubmit();
+          await settle();
+        }
       } finally {
         window.removeEventListener("submit", guard);
       }
@@ -11846,7 +12389,7 @@ async function formExperiment(scope, task) {
         value: control.value,
         checked: control.checked
       }));
-      const reached = await submit(form);
+      const reached = await submit(form, which === "focus");
       const name = describe(target);
       if (which === "invalid-marking") {
         const marked = controlsOf(form).filter((control) => control.getAttribute("aria-invalid") === "true");
@@ -11867,6 +12410,25 @@ async function formExperiment(scope, task) {
           findings.push({
             message: "invalid field's aria-describedby points at no non-empty message element",
             element: name
+          });
+        }
+      } else if (which === "focus") {
+        const invalid = controlsOf(form).filter((control) => visible(control) && (control.getAttribute("aria-invalid") === "true" || !control.validity.valid));
+        if (reached && !reached.prevented || invalid.length === 0) {
+          seen--;
+          continue;
+        }
+        const first = invalid[0];
+        const active = document.activeElement;
+        const onPage = active && active !== document.body ? active : null;
+        const isControl = onPage instanceof HTMLInputElement || onPage instanceof HTMLSelectElement || onPage instanceof HTMLTextAreaElement || onPage instanceof HTMLButtonElement;
+        const interactive = isControl || !!onPage?.matches("a[href], [role=link], [role=button], summary");
+        const target = onPage?.getAttribute("href")?.startsWith("#") ? document.getElementById((onPage.getAttribute("href") ?? "").slice(1)) : null;
+        const onSummary = !!onPage && (!interactive || !!onPage.closest("[role=alert], [role=alertdialog]") || !!target && invalid.some((control) => control === target));
+        if (onPage !== first && !onSummary) {
+          findings.push({
+            message: `after the failed submit focus is on ${onPage ? describe(onPage) : "body"}, expected the first invalid field (${describe(first)}) or an error summary`,
+            element: onPage ? describe(onPage) : "body"
           });
         }
       } else if (which === "description") {
@@ -12281,6 +12843,47 @@ var probes11 = [
     async run({ scope }) {
       const out = await formExperiment(scope, "required");
       return verdict7(out.findings, out.seen, "control labelled as required");
+    }
+  },
+  {
+    id: "UI-272",
+    tier: "behavior",
+    calibration: { representable: true },
+    async run({ scope, stepped }) {
+      const out = await scope.evaluate((root) => {
+        const findings = [];
+        let seen = 0;
+        const controls = [
+          ...root.querySelectorAll("input:not([type=hidden], [type=submit], [type=button], [type=reset], [type=image], [type=checkbox], [type=radio]), select, textarea")
+        ].filter((control) => control.checkVisibility() && !control.matches(":disabled"));
+        for (const control of controls) {
+          seen++;
+          if (control.value === "" && control.getAttribute("aria-invalid") === "true")
+            findings.push({
+              message: 'an empty field nobody has touched has aria-invalid="true" on a fresh load, expected "false" or no attribute',
+              element: `${control.tagName.toLowerCase()}${control.id ? `#${control.id}` : ""}${control.getAttribute("name") ? `[name=${control.getAttribute("name")}]` : ""}`
+            });
+        }
+        return { findings, seen };
+      });
+      if (stepped && out.findings.length > 0)
+        return {
+          status: "not-verified",
+          reason: "An empty field is marked invalid, but the page was put into this state by --step actions, so the field may no longer be untouched. Run this rule on a fresh load."
+        };
+      return verdict7(out.findings, out.seen, "form control");
+    }
+  },
+  {
+    id: "UI-273",
+    tier: "behavior",
+    calibration: {
+      representable: false,
+      reason: "The specimen is a static mock of the moment after the failed submit, with the focus ring drawn on a span; there is no real form to submit or focus to read."
+    },
+    async run({ scope }) {
+      const out = await formExperiment(scope, "focus");
+      return verdict7(out.findings, out.seen, "form that rejects an invalid field on submit");
     }
   }
 ];
@@ -12791,7 +13394,7 @@ var probes12 = [
     id: "UI-050",
     tier: "behavior",
     calibration: { representable: true },
-    async run({ page, scope }) {
+    async run({ page, scope, stepped }) {
       const inputs = scope.locator("input");
       const emailIndices = await inputs.evaluateAll((elements) => elements.flatMap((element, position) => {
         const input = element;
@@ -12834,13 +13437,15 @@ var probes12 = [
           };
         });
         const name = `email#${index}`;
+        const before = stepped ? await readError() : null;
+        const alreadyFlagged = Boolean(before?.text) || Boolean(before?.invalid);
         await field.focus();
         await page.keyboard.press("ControlOrMeta+A");
         await page.keyboard.press("Delete");
         await page.keyboard.type("a@");
         await settleFrames(page);
         const typing = await readError();
-        if (typing.text || typing.invalid) {
+        if (!alreadyFlagged && (typing.text || typing.invalid)) {
           findings.push({
             message: `error shown while still typing (value "a@", no blur): text "${typing.text.slice(0, 60)}", aria-invalid=${typing.invalid}`,
             element: name
@@ -22153,6 +22758,165 @@ async function atWidths(page, mode, widths, measure) {
   }
   return all;
 }
+async function measureWords(scope, kind) {
+  return scope.evaluate(async (root, which) => {
+    await document.fonts.ready;
+    const findings = [];
+    let seen = 0;
+    const describe = (element) => `${element.tagName.toLowerCase()}${element.id ? `#${element.id}` : ""} "${(element.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 30)}"`;
+    const shown = (element) => {
+      const rect = element.getBoundingClientRect();
+      return element.checkVisibility({
+        visibilityProperty: true
+      }) && rect.width > 0 && rect.height > 0;
+    };
+    const lineOf = (lines, rect) => {
+      for (const line of lines) {
+        const overlap = Math.min(line.bottom, rect.bottom) - Math.max(line.top, rect.top);
+        if (overlap > Math.min(line.bottom - line.top, rect.height) / 2)
+          return line;
+      }
+      const line = { top: rect.top, bottom: rect.bottom, words: 0 };
+      lines.push(line);
+      return line;
+    };
+    const words = (element, lines) => {
+      const found = [];
+      const pieces = [];
+      let text = "";
+      let previous = null;
+      const inlineUpTo = (node, ancestor) => {
+        for (let element = node.parentElement;element && element !== ancestor; element = element.parentElement)
+          if (getComputedStyle(element).display !== "inline")
+            return false;
+        return true;
+      };
+      let broken = false;
+      const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+      for (let node = walker.nextNode();node; node = walker.nextNode()) {
+        if (node instanceof Element) {
+          if (node.matches("br, wbr") || getComputedStyle(node).display !== "inline")
+            broken = true;
+          continue;
+        }
+        const parent = node.parentElement;
+        const skipped = !parent || !!parent.closest("code, kbd, samp, pre, script, style") || !parent.checkVisibility({
+          visibilityProperty: true,
+          opacityProperty: true
+        }) || getComputedStyle(parent).hyphens === "auto";
+        if (skipped) {
+          text += " ";
+          previous = null;
+          continue;
+        }
+        if (previous) {
+          const range = document.createRange();
+          range.setStart(previous, 0);
+          range.setEnd(node, 0);
+          const shared = range.commonAncestorContainer;
+          if (broken || !inlineUpTo(previous, shared) || !inlineUpTo(node, shared))
+            text += " ";
+        }
+        broken = false;
+        const content = node.textContent ?? "";
+        pieces.push({ node, at: text.length, length: content.length });
+        text += content;
+        previous = node;
+      }
+      const locate = (index) => {
+        const piece = pieces.find((candidate) => index >= candidate.at && index < candidate.at + candidate.length);
+        return piece ? { node: piece.node, offset: index - piece.at } : undefined;
+      };
+      for (const match of text.matchAll(/\S+/gu)) {
+        const whole = match[0];
+        const word = whole.replace(/^[“‘("'«]+|[.,!?:;”’)"'»]+$/gu, "");
+        if (!/^\p{L}+$/u.test(word) || /\p{Ll}\p{Lu}/u.test(word))
+          continue;
+        if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u.test(word))
+          continue;
+        const first = (match.index ?? 0) + whole.indexOf(word);
+        const from = locate(first);
+        const to = locate(first + word.length - 1);
+        if (!from || !to)
+          continue;
+        const range = document.createRange();
+        range.setStart(from.node, from.offset);
+        range.setEnd(to.node, to.offset + 1);
+        const touched = new Set;
+        for (const rect of range.getClientRects())
+          if (rect.width > 0)
+            touched.add(lineOf(lines, rect));
+        if (touched.size === 0)
+          continue;
+        for (const line of touched)
+          line.words++;
+        found.push({ word, spans: touched.size });
+      }
+      return found;
+    };
+    if (which === "label") {
+      const labels = new Set(root.querySelectorAll("dt, th, label, legend, [role=rowheader], [role=columnheader], [role=term]"));
+      for (const row of root.querySelectorAll("*")) {
+        if (row.children.length !== 2)
+          continue;
+        const [left, right] = row.children;
+        if (!shown(left) || !shown(right))
+          continue;
+        if (left.matches("a, button, input, select, textarea, [role=button]") || left.querySelector("a, button, input, select, textarea, img, svg"))
+          continue;
+        const text = (left.textContent ?? "").trim();
+        if (text === "" || text.length > 40)
+          continue;
+        if (left.getBoundingClientRect().right <= right.getBoundingClientRect().left + 1)
+          labels.add(left);
+      }
+      for (const label of labels) {
+        if (!shown(label) || label.closest("code, kbd, samp, pre"))
+          continue;
+        const found = words(label, []);
+        if (found.length === 0)
+          continue;
+        seen++;
+        for (const { word, spans } of found)
+          if (spans > 1)
+            findings.push({
+              message: `the word "${word}" breaks across ${spans} lines in a label ${Math.round(label.getBoundingClientRect().width)}px wide; limit: every ordinary word on one line`,
+              element: describe(label)
+            });
+      }
+      return { findings, seen };
+    }
+    for (const block of root.querySelectorAll("*")) {
+      if (block.closest("code, kbd, samp, pre, script, style"))
+        continue;
+      const style = getComputedStyle(block);
+      if (style.display.startsWith("inline") || style.display === "contents")
+        continue;
+      if (style.whiteSpace.startsWith("pre") || block.querySelector("br"))
+        continue;
+      const ownText = [...block.childNodes].some((child) => child.nodeType === Node.TEXT_NODE && (child.textContent ?? "").trim() !== "");
+      const displays = [...block.children].map((child) => getComputedStyle(child).display).filter((display) => display !== "none");
+      if (displays.some((display) => !display.startsWith("inline")))
+        continue;
+      if (!ownText && (displays.length === 0 || displays.some((display) => display !== "inline")))
+        continue;
+      if (!shown(block))
+        continue;
+      const lines = [];
+      const found = words(block, lines);
+      if (found.length < 4)
+        continue;
+      seen++;
+      const single = lines.filter((line) => line.words === 1).length;
+      if (lines.length >= 4 && single >= lines.length * 0.75)
+        findings.push({
+          message: `${single} of ${lines.length} lines hold one word in a block ${Math.round(block.getBoundingClientRect().width)}px wide; limit: under 75% of lines once there are 4 or more`,
+          element: describe(block)
+        });
+    }
+    return { findings, seen };
+  }, kind);
+}
 var probes24 = [
   {
     id: "UI-021",
@@ -22626,6 +23390,34 @@ var probes24 = [
         return {
           status: "not-applicable",
           reason: "No visible prose text in scope."
+        };
+      return result4(out.findings);
+    }
+  },
+  {
+    id: "UI-274",
+    tier: "dom",
+    calibration: { representable: true },
+    async run({ scope }) {
+      const out = await measureWords(scope, "label");
+      if (out.seen === 0)
+        return {
+          status: "not-applicable",
+          reason: "No label in a label-and-value row in scope."
+        };
+      return result4(out.findings);
+    }
+  },
+  {
+    id: "UI-275",
+    tier: "dom",
+    calibration: { representable: true },
+    async run({ scope }) {
+      const out = await measureWords(scope, "prose");
+      if (out.seen === 0)
+        return {
+          status: "not-applicable",
+          reason: "No block of running text in scope."
         };
       return result4(out.findings);
     }
@@ -23450,10 +24242,17 @@ var allProbes = [
 ].sort((a, b) => a.id.localeCompare(b.id));
 
 // src/cli/run-probes.ts
-var stateUnavailable = (selector) => ({
-  status: "not-verified",
-  reason: `expected state never became visible (${selector})`
-});
+async function reachState(page, url, options) {
+  await page.goto(url, { waitUntil: "load" });
+  if (options.steps?.length) {
+    const failed = (await runSteps(page, options.steps)).find((outcome) => !outcome.ok);
+    if (failed)
+      return `step "${failed.action}" failed: ${failed.error ?? "no detail"}`;
+  }
+  if (options.readySelector && !await waitForExpectedState(page, options.readySelector))
+    return `expected state never became visible (${options.readySelector})`;
+  return;
+}
 var titleOf = (id) => defects.find((defect) => defect.id === id)?.title ?? "";
 function loadPlaywright() {
   const requireFromProject = createRequire(join2(process.cwd(), "package.json"));
@@ -23488,9 +24287,9 @@ async function runProbe(browser, shared, probe, url, options) {
   }) : shared;
   try {
     if (page !== shared) {
-      await page.goto(url, { waitUntil: "load" });
-      if (options.readySelector && !await waitForExpectedState(page, options.readySelector))
-        return stateUnavailable(options.readySelector);
+      const unreached = await reachState(page, url, options);
+      if (unreached)
+        return { status: "not-verified", reason: unreached };
     }
     const matches = page.locator(options.scope);
     const count = await matches.count();
@@ -23505,7 +24304,7 @@ async function runProbe(browser, shared, probe, url, options) {
         reason: `scope ${options.scope} matched ${count} elements; expected one`
       };
     const scope = matches.first();
-    return await probe.run({ page, scope, mode: "page" });
+    return await probe.run({ page, scope, mode: "page", stepped: Boolean(options.steps?.length) });
   } catch (error) {
     return {
       status: "not-verified",
@@ -23524,13 +24323,12 @@ async function runProbes(browser, url, probes, options) {
   });
   const rows = [];
   try {
-    await shared.goto(url, { waitUntil: "load" });
-    const missingState = options.readySelector && !await waitForExpectedState(shared, options.readySelector) ? options.readySelector : undefined;
+    const missingState = await reachState(shared, url, options);
     for (const probe of probes) {
       if (options.colorScheme && probe.tier !== "behavior") {
         await shared.emulateMedia({ colorScheme: options.colorScheme });
       }
-      const result = missingState === undefined ? await runProbe(browser, shared, probe, url, options) : stateUnavailable(missingState);
+      const result = missingState === undefined ? await runProbe(browser, shared, probe, url, options) : { status: "not-verified", reason: missingState };
       rows.push({
         id: probe.id,
         title: titleOf(probe.id),
@@ -23557,6 +24355,7 @@ var usage = `Usage: ui-verify <command> [options]
 Commands:
   capture    --page <name>=<url> (repeat for each page and state) [--tier quick|full]
              [--widths 375,1280] [--themes light,dark] [--category <keys>] [--rules <ids>]
+             [--step <page>=<action>] (repeat; a page's steps run in order before its capture)
              [--ready <page>=<selector>] [--probe-scope <page>=<selector>]
              [--require-probe <page>=<ids>] (repeat per page)
              [--base <git ref>] [--out <folder>]
@@ -23565,6 +24364,14 @@ Commands:
   compare    --base <record folder> --candidate <record folder>
   check      --record <folder> [--revision <full commit SHA>] [--require-probe <page>=<ids>]
              [--probe-scope <page>=<selector>]
+
+Steps put a page into a state its URL can't reach. Each is one action:
+  click:<selector>  hover:<selector>  focus:<selector>  wait:<selector>
+  fill:<selector>=<value>  press:<key>
+Give the same URL a second --page name for each state, and its own steps.
+
+A page taller than the viewport is also written as viewport-height slices. Read the slices, not only the
+full-page image: a tall image is scaled down when a model reads it.
 
 The record folder defaults to .loupe/verify/<time> and is printed by capture.`;
 var run = (command, args) => {
@@ -23652,6 +24459,7 @@ async function capture(values) {
   if (new Set(names).size !== names.length)
     throw new Error("Each --page needs a distinct name.");
   const ready = pageOptions(values.ready ?? [], "ready", names);
+  const steps = parseSteps(values.step ?? [], names);
   const probeScopes = pageOptions(values["probe-scope"] ?? [], "probe-scope", names);
   const requiredProbes = parseRequiredProbes(values["require-probe"] ?? [], names);
   const tier = values.tier === "full" ? "full" : "quick";
@@ -23702,7 +24510,7 @@ async function capture(values) {
     for (const page of pages)
       for (const theme of themes)
         for (const width of widths) {
-          const cell = await captureCell(browser, folder, { ...page, readySelector: ready.get(page.name) }, width, theme);
+          const cell = await captureCell(browser, folder, { ...page, readySelector: ready.get(page.name), steps: steps.get(page.name) }, width, theme);
           cells.push(cell);
           console.error(`captured ${cell.id}`);
         }
@@ -23721,7 +24529,8 @@ async function capture(values) {
         width: cell.width,
         height: captureHeight,
         colorScheme: cell.theme,
-        readySelector: ready.get(cell.page)
+        readySelector: ready.get(cell.page),
+        steps: steps.get(cell.page)
       });
       const exitCode = probeExitCode(rows);
       probeRuns.push({
@@ -23763,7 +24572,8 @@ async function capture(values) {
         widths,
         themes,
         probesSelected: probeRuns.length > 0,
-        base
+        base,
+        steppedPages: [...steps.keys()]
       })
     };
     writeJson(join3(folder, "record.json"), record);
@@ -23774,8 +24584,17 @@ async function capture(values) {
   console.log(folder);
   console.log(`
 Cells to judge cold, one verdict each, before opening any reference:`);
-  for (const cell of cells)
+  for (const cell of cells) {
     console.log(`  ${cell.id}  ${join3(folder, cell.capture)}`);
+    for (const slice of cell.slices ?? [])
+      console.log(`    slice at ${slice.top} px  ${join3(folder, slice.capture)}`);
+    for (const step of cell.steps ?? [])
+      if (!step.ok)
+        console.log(`    step failed: ${step.action}: ${step.error}`);
+  }
+  if (cells.some((cell) => cell.slices?.length))
+    console.log(`
+Read every slice of a cell before its verdict. The full-page image shows the layout; the slices show the detail.`);
   return 0;
 }
 function loadRecord(folder) {
@@ -23895,6 +24714,14 @@ function check(values) {
     } else if (createHash2("sha256").update(readFileSync(path)).digest("hex") !== cell.sha256) {
       readiness.blockers.push(`${cell.id}: capture changed after it was recorded.`);
     }
+    for (const [index, slice] of (cell.slices ?? []).entries()) {
+      const slicePath = join3("captures", `${cell.id}.slice-${String(index + 1).padStart(2, "0")}.png`);
+      const file = join3(folder, slicePath);
+      if (slice.capture !== slicePath || !statSync(file, { throwIfNoEntry: false })?.isFile())
+        readiness.blockers.push(`${cell.id}: slice ${index + 1} is missing.`);
+      else if (createHash2("sha256").update(readFileSync(file)).digest("hex") !== slice.sha256)
+        readiness.blockers.push(`${cell.id}: slice ${index + 1} changed after it was recorded.`);
+    }
   }
   readiness.ready = readiness.blockers.length === 0;
   const comparisonPath = join3(folder, "comparison.md");
@@ -23917,6 +24744,7 @@ async function main() {
       category: { type: "string" },
       rules: { type: "string" },
       ready: { type: "string", multiple: true },
+      step: { type: "string", multiple: true },
       "probe-scope": { type: "string", multiple: true },
       "require-probe": { type: "string", multiple: true },
       base: { type: "string" },
