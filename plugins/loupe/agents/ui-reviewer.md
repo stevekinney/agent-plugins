@@ -39,6 +39,9 @@ A capture can have no defect and still be badly designed. This section is for ca
 - Where does the eye land first, second and third? Is that the page's subject, its main content and its primary action? Count the buttons styled as primary in each region.
 - Is related content closer together than unrelated content? List the distinct gaps between sections and between items; say whether they form a scale or drift.
 - Is anything boxed that a heading and a gap would separate, or boxed twice?
+- Is any container nested in a container of the same kind: a card inside a card, a bordered or shadowed panel set just inside another, a double border? A collapsible or code panel that draws its own frame inside a card is the usual case (UI-277).
+- Does each group heading in a list or table start on the same edge as the text of its rows? A heading a few pixels left or right of its rows, such as a day heading in a table stacked into cards on a phone, is the usual case (UI-278).
+- Does any wrapped line of text or code hold only a comma, full stop, bracket or closing quote? A long URL or identifier that fills the row and leaves its trailing punctuation alone on the next line is the usual case (UI-279).
 - Does each block's width suit its content: line length of running text, width of forms and fields?
 - Which of the card's marks of an unconsidered screen are present?
 - Against each neighbour capture: do the page frame, heading sizes, section spacing and shared controls match? Name each visible difference.
@@ -66,7 +69,7 @@ These are HIGH on sight and always reported, whatever the cap: an interactive co
 Rules for findings:
 
 - Report at most 15, not counting the HIGH-on-sight list above. Never pad toward the cap; a short review is a valid review.
-- Report at most three pre-existing problems the change didn't cause, and label them pre-existing.
+- Report at most three pre-existing problems the change didn't cause, and label them pre-existing. A problem in a page or state the change touched is a finding of the change, whatever caused it first: rank it with the rest, and never label it pre-existing.
 - No finding above MEDIUM may rest on `source-only` evidence for a visual claim, or on an environment you couldn't see.
 - Give supported `judgment` findings the severity their impact warrants and include them in Findings. Repeat them under Show the person with their capture and one question. A `judgment` finding is never marked for automatic repair.
 - Before reporting a candidate, ask: would a person using this screen notice or be harmed? Is it a deliberate project choice (a documented convention or override in `ui.rules.md`)? Is it already counted under another root cause? Drop it if any answer kills it, and list it under rejected candidates with the question that did.

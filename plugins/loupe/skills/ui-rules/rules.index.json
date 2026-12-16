@@ -1930,5 +1930,26 @@
     "category": "overflow",
     "tier": "judgment",
     "card": "references/overflow.md"
+  },
+  {
+    "id": "UI-277",
+    "title": "A card inside a card",
+    "category": "alignment",
+    "tier": "dom",
+    "card": "references/alignment.md"
+  },
+  {
+    "id": "UI-278",
+    "title": "A group heading off its rows' text edge",
+    "category": "alignment",
+    "tier": "dom",
+    "card": "references/alignment.md"
+  },
+  {
+    "id": "UI-279",
+    "title": "Punctuation stranded on a line of its own",
+    "category": "type",
+    "tier": "dom",
+    "card": "references/type.md"
   }
 ]
