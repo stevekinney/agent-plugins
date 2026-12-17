@@ -1,9 +1,9 @@
 // src/cli/ui-verify.ts
 import { spawnSync } from "node:child_process";
 import { createHash as createHash2 } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { existsSync as existsSync2, mkdirSync, readdirSync, readFileSync as readFileSync2, statSync as statSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { arch, platform, release } from "node:os";
-import { join as join3, relative, resolve } from "node:path";
+import { join as join4, relative, resolve as resolve2 } from "node:path";
 import { parseArgs } from "node:util";
 
 // src/verify/capture-cell.ts
@@ -158,7 +158,9 @@ function findWeakenedChecks(diff) {
 function coverageGaps(options) {
   const gaps = [];
   const missingWidths = fullWidths.filter((width) => !options.widths.includes(width));
-  if (missingWidths.length)
+  if (options.boardsOnly)
+    gaps.push("Each canvas board was captured at its own width only; its layout at other widths is not part of the board.");
+  else if (missingWidths.length)
     gaps.push(`Widths ${missingWidths.join(", ")} px were not captured (quick tier).`);
   if (!options.themes.includes("dark"))
     gaps.push("The dark theme was not captured.");
@@ -606,13 +608,81 @@ async function captureCell(browser, folder, page, width, theme) {
     await context.close();
   }
 }
+
+// src/verify/canvas-boards.ts
+import { createServer } from "node:http";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { basename, extname, join as join2, resolve, sep } from "node:path";
+var boardSuffix = /\.dc\.html$/;
+function parseBoards(entries) {
+  const boards = entries.map((entry) => {
+    const split = entry.lastIndexOf("@");
+    const file = split < 0 ? entry : entry.slice(0, split);
+    const widths = (split < 0 ? "" : entry.slice(split + 1)).split(",").map(Number);
+    if (!boardSuffix.test(file) || widths.some((width) => !Number.isInteger(width) || width < 200))
+      throw new Error(`--board needs <file>.dc.html@<width> with a whole pixel width of at least 200, got "${entry}"`);
+    const name = basename(file).replace(boardSuffix, "");
+    if (!/^[\w.-]+$/.test(name))
+      throw new Error(`board names use letters, digits, dots and dashes: "${name}"`);
+    return { name, file, widths };
+  });
+  if (new Set(boards.map((board) => board.name)).size !== boards.length)
+    throw new Error("Each --board needs a distinct file name.");
+  return boards;
+}
+var types = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".woff2": "font/woff2"
+};
+async function serveBoards(root, runtime) {
+  const folder = resolve(root);
+  if (!statSync(folder, { throwIfNoEntry: false })?.isDirectory())
+    throw new Error(`--board-root ${root} is not a folder.`);
+  const runtimeFile = runtime ? resolve(runtime) : join2(folder, "support.js");
+  if (!existsSync(runtimeFile))
+    throw new Error(`No canvas runtime at ${runtimeFile}. The canvas host serves support.js and it is not in the design's files: pass --runtime <path to a copy of support.js>.`);
+  const server = createServer((request, response) => {
+    let path;
+    try {
+      path = decodeURIComponent(new URL(request.url ?? "/", "http://127.0.0.1").pathname);
+    } catch {
+      response.statusCode = 400;
+      response.end();
+      return;
+    }
+    const own = resolve(join2(folder, path));
+    const asksForRuntime = path === "/support.js" || basename(path) === "support.js" && (runtime !== undefined || !statSync(own, { throwIfNoEntry: false })?.isFile());
+    const file = asksForRuntime ? runtimeFile : own;
+    const inside = file === runtimeFile || file.startsWith(folder + sep);
+    if (!inside || !statSync(file, { throwIfNoEntry: false })?.isFile()) {
+      response.statusCode = 404;
+      response.end();
+      return;
+    }
+    response.setHeader("content-type", types[extname(file)] ?? "application/octet-stream");
+    response.end(readFileSync(file));
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  return {
+    origin: `http://127.0.0.1:${port}`,
+    close: () => new Promise((done) => server.close(() => done()))
+  };
+}
 // plugins/loupe/.claude-plugin/plugin.json
 var plugin_default = {
   name: "loupe",
   displayName: "Loupe",
   icon: "./assets/icon.png",
-  version: "0.11.0",
-  description: "Design guidance, interface rules and visual verification for coding agents: a design step before building, 279 known UI defects each with its fix and check, and screenshots of every state reviewed before the work is called done.",
+  version: "0.12.0",
+  description: "Design guidance, interface rules and visual verification for coding agents: a design step before building, 283 known UI defects each with its fix and check, and screenshots of every state reviewed before the work is called done.",
   author: { name: "Lost Gradient", url: "https://github.com/stevekinney" },
   homepage: "https://github.com/stevekinney/loupe",
   repository: "https://github.com/stevekinney/loupe",
@@ -622,7 +692,7 @@ var plugin_default = {
 
 // src/cli/run-probes.ts
 import { createRequire } from "node:module";
-import { join as join2 } from "node:path";
+import { join as join3 } from "node:path";
 
 // src/catalog/categories.json
 var categories_default = [
@@ -3144,7 +3214,7 @@ var defects_default = [
     fix: "Put the badge in the flow beside the title and let the row wrap, so neither covers the other.",
     detection: {
       tier: "dom",
-      check: "At 320px, render each card with a very long title and the badge, then compute the intersection of the badge rect and each title line Range rect.",
+      check: "At 320px, render each card with a very long title and the badge, then compute the intersection of the badge rect and each title line Range rect. Count it only where both are painted: the badge and the title are in the hit stack at the intersection's centre with no other surface, such as a sheet or a sticky bar, between them. Skip visually hidden titles.",
       threshold: "Intersection area is 0 px squared for every title line.",
       question: null,
       alternatives: []
@@ -4874,6 +4944,62 @@ var defects_default = [
       tier: "dom",
       check: "In every block of visible text, including pre and code with `white-space: pre-wrap`, find each run of closing punctuation (a comma, full stop, semicolon, colon, closing bracket, brace or parenthesis, or a quote) and use `Range.getClientRects` on its characters and on the visible character before and after it. At 320px as well as at desktop width, fail a run that starts a rendered line and ends it. A run that starts a line because the source put it there (a `}` after a newline in preformatted text, or after a `<br>`) is not a failure.",
       threshold: "Zero rendered lines whose only visible content is closing punctuation and that the source did not start itself.",
+      question: null,
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-280",
+    category: "controls",
+    title: "Actions scattered across one container",
+    why: "The card's buttons sit on a different left edge and a different right edge in each row, so the eye has no line to follow and has to hunt for the next action.",
+    fix: "Put a container's actions in one group on one alignment line: a single row at the end of the container, or a stack that shares one left edge. Keep icon-only controls such as a menu button out of the count.",
+    detection: {
+      tier: "dom",
+      check: "For each container (form, fieldset, section, article, dialog, group or framed box), collect its visible actions that have a text label (button, input[type=submit|button], [role=button]), skipping icon-only controls, fixed or absolute boxes and anything in a nav, table, toolbar, menu or tab list. Group them into rows by vertical overlap, and take each row's leftmost and rightmost edge.",
+      threshold: "A container with actions in two or more rows has every row start at one left edge (within 2px) or end at one right edge (within 2px).",
+      question: null,
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-281",
+    category: "forms",
+    title: "A send button stranded from the box it submits",
+    why: "The button sits on its own row far below the composer, or off to one side, so it doesn't read as the end of that input and the person looks for how to send.",
+    fix: "Attach the button to the composer: inside the field's frame, on the same row beside it, or directly under it on one of its edges, within 16px.",
+    detection: {
+      tier: "dom",
+      check: "For each form or container that holds exactly one field, a multi-line one (textarea, [contenteditable] or [role=textbox]), and exactly one submit action (type=submit, or a name that starts with send, post, reply, comment, submit, add, ask or save), measure the distance between the field's border box and the button's border box.",
+      threshold: "The button overlaps the field, or the distance between their border boxes is 16px or less.",
+      question: null,
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-283",
+    category: "alignment",
+    title: "A bordered box around every row of a list",
+    why: "Every item of one list draws its own border or shadow, so a plain list of rows reads as a stack of separate cards and adds a frame for each item.",
+    fix: "Frame the list once and separate the rows with a divider line, or drop the frames and keep the spacing. Keep a frame on each item only when the item is a card with its own content, or a choice that shows it is selected.",
+    detection: {
+      tier: "dom",
+      check: "For each parent, take its visible children that share one tag and one class, sit in one column on one left edge, and are 96px tall or less. Skip a child that holds a checkbox or radio, or an image larger than 48px, and any table or grid with more than one column. Count the children that draw a border on three or more sides or an outer shadow.",
+      threshold: "No list of 3 or more such rows has every row drawing its own frame.",
+      question: null,
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-284",
+    category: "alignment",
+    title: "A description indented past its label",
+    why: "The description under a checkbox label starts to the right of the label's own text, so the extra indent reads as a second level that nothing else in the list has.",
+    fix: "Start the description at the label's left edge, the same line the label text starts on, so the checkbox and its two lines of text make one block.",
+    detection: {
+      tier: "dom",
+      check: "For each checkbox, radio or switch, take the left edge of its label text (the first rendered line of its label, not counting the control) and the left edge of its description (the visible elements named by aria-describedby, or the label's own element that sits below the label text). Compare them when the description is below the label.",
+      threshold: "The description's left edge is no more than 2px to the right of the label text's left edge.",
       question: null,
       alternatives: []
     }
@@ -6608,6 +6734,176 @@ var probes2 = [
           reason: "No group heading with rows beneath it in scope."
         };
       return verdict2(findings);
+    }
+  },
+  {
+    id: "UI-283",
+    tier: "dom",
+    calibration: { representable: true },
+    async run({ scope }) {
+      const outcome = await scope.evaluate((root) => {
+        const name = (element) => `${element.tagName.toLowerCase()}${element.getAttribute("class") ? `.${String(element.getAttribute("class")).trim().split(/\s+/).join(".")}` : ""}`;
+        const sides = ["Top", "Right", "Bottom", "Left"];
+        const alpha = (color) => {
+          if (color === "transparent")
+            return 0;
+          const slash = color.match(/\/\s*([\d.]+)(%?)\s*\)$/);
+          if (slash)
+            return parseFloat(slash[1]) / (slash[2] === "%" ? 100 : 1);
+          const parts = color.match(/\(([^)]*)\)/)?.[1]?.split(",") ?? [];
+          return parts.length > 3 ? parseFloat(parts[3]) : 1;
+        };
+        const framed = (element) => {
+          const style = getComputedStyle(element);
+          const record = style;
+          const bordered = sides.filter((side) => parseFloat(record[`border${side}Width`]) > 0 && !["none", "hidden"].includes(record[`border${side}Style`]) && alpha(record[`border${side}Color`]) > 0).length;
+          if (bordered >= 3)
+            return true;
+          if (style.boxShadow === "none")
+            return false;
+          return style.boxShadow.split(/,(?![^(]*\))/).some((shadow) => {
+            if (/\binset\b/.test(shadow))
+              return false;
+            const color = shadow.match(/[a-z-]+\([^)]*\)|transparent/)?.[0];
+            if (color !== undefined && alpha(color) <= 0)
+              return false;
+            const [x = 0, y = 0, blur = 0, spread = 0] = (shadow.replace(/[a-z-]+\([^)]*\)/, "").match(/-?[\d.]+px/g) ?? []).map(parseFloat);
+            if (blur === 0 && spread === 0)
+              return x !== 0 && y !== 0;
+            return x === 0 && y === 0 && blur === 0 ? spread > 0 : blur > 0 || spread > 0;
+          });
+        };
+        const shown = (element) => {
+          const rect = element.getBoundingClientRect();
+          const position = getComputedStyle(element).position;
+          return element.checkVisibility({ visibilityProperty: true }) && rect.width > 0 && rect.height > 0 && position !== "absolute" && position !== "fixed";
+        };
+        const choiceSelector = "input[type='checkbox'], input[type='radio'], [role='checkbox'], [role='radio'], [role='option']";
+        const isRow = (element) => !element.matches("tr, td, th, label") && element.getBoundingClientRect().height <= 96 && !element.matches(choiceSelector) && !element.querySelector(choiceSelector) && ![...element.querySelectorAll("img, picture, video, canvas, svg")].some((media) => {
+          const rect = media.getBoundingClientRect();
+          return rect.width > 48 || rect.height > 48;
+        });
+        const findings = [];
+        let measured = 0;
+        for (const parent of [root, ...root.querySelectorAll("*")]) {
+          if (parent.matches("table, thead, tbody, tfoot, tr"))
+            continue;
+          const kids = [...parent.children].filter(shown).map((child) => child.getBoundingClientRect());
+          if (kids.some((a, index) => kids.slice(index + 1).some((b) => Math.abs(a.left - b.left) > 2 && a.top < b.bottom - 1 && b.top < a.bottom - 1)))
+            continue;
+          const groups = new Map;
+          for (const child of parent.children) {
+            if (!shown(child))
+              continue;
+            const key = `${child.tagName}|${child.getAttribute("class") ?? ""}`;
+            groups.set(key, [...groups.get(key) ?? [], child]);
+          }
+          for (const items of groups.values()) {
+            const rows = items.filter(isRow);
+            if (rows.length < 3 || rows.length !== items.length)
+              continue;
+            const rects = rows.map((row) => row.getBoundingClientRect());
+            const oneColumn = rects.every((rect, index) => Math.abs(rect.left - rects[0].left) <= 2 && (index === 0 || rect.top >= rects[index - 1].bottom - 1));
+            if (!oneColumn)
+              continue;
+            measured++;
+            const boxed = rows.filter(framed).length;
+            if (boxed === rows.length) {
+              findings.push({
+                message: `all ${boxed} rows of the list each draw their own border or shadow; limit: not every row of 3 or more`,
+                element: name(parent)
+              });
+            }
+          }
+        }
+        return { measured, findings };
+      });
+      if (outcome.measured === 0)
+        return {
+          status: "not-applicable",
+          reason: "No list of three or more stacked rows in scope."
+        };
+      return verdict2(outcome.findings);
+    }
+  },
+  {
+    id: "UI-284",
+    tier: "dom",
+    calibration: { representable: true },
+    async run({ scope }) {
+      const outcome = await scope.evaluate((root) => {
+        const name = (element) => `${element.tagName.toLowerCase()}${element.id ? `#${element.id}` : ""}`;
+        const shown = (element) => element.checkVisibility({ visibilityProperty: true });
+        const renders = (element) => {
+          let boxed = element;
+          while (boxed && boxed.parentElement && getComputedStyle(boxed).display === "contents")
+            boxed = boxed.parentElement;
+          return boxed !== null && element !== null && getComputedStyle(element).visibility === "visible" && boxed.checkVisibility({ visibilityProperty: true });
+        };
+        const firstLine = (element, skip) => {
+          const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+          for (let node = walker.nextNode();node; node = walker.nextNode()) {
+            if (!node.textContent?.trim())
+              continue;
+            if (!renders(node.parentElement))
+              continue;
+            if (skip.some((other) => other.contains(node)))
+              continue;
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            const rect = [...range.getClientRects()].find((candidate) => candidate.width > 0);
+            if (rect)
+              return { left: rect.left, bottom: rect.bottom };
+          }
+          return null;
+        };
+        const findings = [];
+        let measured = 0;
+        const choices = root.querySelectorAll("input[type='checkbox'], input[type='radio'], [role='checkbox'], [role='radio'], [role='switch']");
+        for (const control of choices) {
+          const label = control.labels?.[0] ?? control.closest("label") ?? (control.id ? document.querySelector(`label[for="${CSS.escape(control.id)}"]`) : null) ?? (control.getAttribute("aria-labelledby") ?? "").split(/\s+/).filter(Boolean).map((id) => document.getElementById(id)).find((element) => element !== null) ?? null;
+          if (!label || !root.contains(label))
+            continue;
+          const described = (control.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean).map((id) => document.getElementById(id)).filter((element) => element !== null);
+          const holdsControl = (element) => element.matches("label, input, select, textarea, button, [role='checkbox'], [role='radio'], [role='switch']") || element.querySelector("input, select, textarea, button, [role='checkbox'], [role='radio'], [role='switch']") !== null;
+          const sibling = label.nextElementSibling;
+          if (described.length === 0 && sibling && !holdsControl(sibling) && renders(sibling) && (sibling.textContent ?? "").trim() !== "")
+            described.push(sibling);
+          if (described.length === 0) {
+            const primary = firstLine(label, [control]);
+            for (const child of label.querySelectorAll("*"))
+              if (child !== control && !child.contains(control) && !control.contains(child) && !holdsControl(child) && getComputedStyle(child).display !== "inline") {
+                const line = firstLine(child, []);
+                if (primary && line && line.bottom > primary.bottom)
+                  described.push(child);
+              }
+          }
+          const descriptions = described.filter((element) => renders(element) && (element.textContent ?? "").trim() !== "");
+          const labelLine = firstLine(label, [control, ...descriptions]);
+          if (!labelLine)
+            continue;
+          for (const description of descriptions) {
+            const line = firstLine(description, []);
+            if (!line || line.bottom <= labelLine.bottom)
+              continue;
+            measured++;
+            const indent = line.left - labelLine.left;
+            if (indent > 2) {
+              findings.push({
+                message: `the description starts ${indent.toFixed(0)}px to the right of its label's text; limit 2px`,
+                element: name(description)
+              });
+            }
+          }
+        }
+        return { measured, findings };
+      });
+      if (outcome.measured === 0)
+        return {
+          status: "not-applicable",
+          reason: "No checkbox, radio or switch has a description under its label."
+        };
+      return verdict2(outcome.findings);
     }
   }
 ];
@@ -9067,6 +9363,141 @@ var probes5 = [
           reason: "No delete or remove control in scope"
         };
       return done(result.findings);
+    }
+  },
+  {
+    id: "UI-280",
+    tier: "dom",
+    calibration: { representable: true },
+    async run({ scope }) {
+      const outcome = await scope.evaluate((root) => {
+        const name = (element) => `${element.tagName.toLowerCase()}${element.getAttribute("class") ? `.${String(element.getAttribute("class")).trim().split(/\s+/).join(".")}` : ""}`;
+        const sides = ["Top", "Right", "Bottom", "Left"];
+        const actions = "button, input[type='submit'], input[type='button'], [role='button']";
+        const containers = "form, fieldset, section, article, dialog, [role='dialog'], [role='alertdialog'], [role='group'], [role='region'], aside, details";
+        const skipped = "nav, table, [role='toolbar'], [role='menu'], [role='menubar'], [role='tablist'], [role='listbox']";
+        const alpha = (color) => {
+          if (color === "transparent")
+            return 0;
+          const slash = color.match(/\/\s*([\d.]+)(%?)\s*\)$/);
+          if (slash)
+            return parseFloat(slash[1]) / (slash[2] === "%" ? 100 : 1);
+          const parts = color.match(/\(([^)]*)\)/)?.[1]?.split(",") ?? [];
+          return parts.length > 3 ? parseFloat(parts[3]) : 1;
+        };
+        const framed = (element) => {
+          const style = getComputedStyle(element);
+          const record = style;
+          const bordered = sides.filter((side) => parseFloat(record[`border${side}Width`]) > 0 && !["none", "hidden"].includes(record[`border${side}Style`]) && alpha(record[`border${side}Color`]) > 0).length;
+          return bordered >= 3 || style.boxShadow !== "none";
+        };
+        const label = (element) => {
+          if (element instanceof HTMLInputElement)
+            return element.value.trim();
+          let text = "";
+          const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+          for (let node = walker.nextNode();node; node = walker.nextNode()) {
+            const owner = node.parentElement;
+            if (!owner)
+              continue;
+            let boxed = owner;
+            while (boxed !== element && getComputedStyle(boxed).display === "contents" && boxed.parentElement)
+              boxed = boxed.parentElement;
+            if (getComputedStyle(owner).visibility !== "visible" || !boxed.checkVisibility({ visibilityProperty: true }))
+              continue;
+            let readable = true;
+            for (let up = owner;up && readable; up = up === element ? null : up.parentElement) {
+              if (up.closest("svg"))
+                readable = false;
+              if (getComputedStyle(up).display === "contents")
+                continue;
+              const box = up.getBoundingClientRect();
+              if (box.width <= 1 || box.height <= 1)
+                readable = false;
+            }
+            if (readable)
+              text += node.textContent ?? "";
+          }
+          return text.trim();
+        };
+        const containerOf = (element) => {
+          for (let node = element.parentElement;node; node = node.parentElement) {
+            if (node.matches(containers) || framed(node))
+              return node;
+            if (node === root)
+              return null;
+          }
+          return null;
+        };
+        const groups = new Map;
+        for (const element of root.querySelectorAll(actions)) {
+          if (!element.checkVisibility({ visibilityProperty: true }) || element.closest(skipped) || label(element) === "")
+            continue;
+          const position = getComputedStyle(element).position;
+          if (position === "fixed" || position === "absolute")
+            continue;
+          const rect = element.getBoundingClientRect();
+          if (rect.width < 1 || rect.height < 1)
+            continue;
+          const container = containerOf(element);
+          if (!container)
+            continue;
+          let floating = false;
+          for (let node = element.parentElement;node && node !== container; node = node.parentElement) {
+            const wrapper = getComputedStyle(node).position;
+            if (wrapper === "fixed" || wrapper === "absolute")
+              floating = true;
+          }
+          if (floating)
+            continue;
+          groups.set(container, [
+            ...groups.get(container) ?? [],
+            { element, rect }
+          ]);
+        }
+        const findings = [];
+        let measured = 0;
+        for (const [container, members] of groups) {
+          if (members.length < 2)
+            continue;
+          measured++;
+          const rows = [];
+          for (const { rect } of [...members].sort((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left)) {
+            const row = rows.find((candidate) => Math.min(candidate.bottom, rect.bottom) - Math.max(candidate.top, rect.top) > 0.5 * Math.min(rect.height, candidate.bottom - candidate.top));
+            if (row) {
+              row.top = Math.min(row.top, rect.top);
+              row.bottom = Math.max(row.bottom, rect.bottom);
+              row.left = Math.min(row.left, rect.left);
+              row.right = Math.max(row.right, rect.right);
+            } else
+              rows.push({
+                top: rect.top,
+                bottom: rect.bottom,
+                left: rect.left,
+                right: rect.right
+              });
+          }
+          if (rows.length < 2)
+            continue;
+          const lefts = rows.map((row) => row.left);
+          const rights = rows.map((row) => row.right);
+          const leftSpread = Math.max(...lefts) - Math.min(...lefts);
+          const rightSpread = Math.max(...rights) - Math.min(...rights);
+          if (leftSpread > 2 && rightSpread > 2) {
+            findings.push({
+              message: `${members.length} actions in ${rows.length} rows start ${leftSpread.toFixed(0)}px apart and end ${rightSpread.toFixed(0)}px apart; limit: one shared left or right edge within 2px`,
+              element: name(container)
+            });
+          }
+        }
+        return { measured, findings };
+      });
+      if (outcome.measured === 0)
+        return {
+          status: "not-applicable",
+          reason: "No container holds two or more labelled actions."
+        };
+      return done(outcome.findings);
     }
   }
 ];
@@ -14000,6 +14431,75 @@ var probes12 = [
         await field.blur();
       }
       return done3(findings);
+    }
+  },
+  {
+    id: "UI-281",
+    tier: "dom",
+    calibration: { representable: true },
+    async run({ scope }) {
+      const outcome = await scope.evaluate((root) => {
+        const name = (element) => `${element.tagName.toLowerCase()}${element.getAttribute("class") ? `.${String(element.getAttribute("class")).trim().split(/\s+/).join(".")}` : ""}`;
+        const multiline = "textarea, [contenteditable=''], [contenteditable='true'], [contenteditable='plaintext-only'], [role='textbox']";
+        const anyField = `${multiline}, input:not([type='hidden']):not([type='checkbox']):not([type='radio']):not([type='submit']):not([type='button']):not([type='reset']):not([type='image']):not([type='file']):not([type='range']):not([type='color']), select`;
+        const submitName = /^(send|post|reply|comment|submit|add|ask|save)\b/i;
+        const shown = (element) => element.checkVisibility({ visibilityProperty: true }) && element.getBoundingClientRect().width > 0;
+        const isSubmit = (button) => {
+          if (!shown(button))
+            return false;
+          const type = button.getAttribute("type")?.toLowerCase();
+          const text = (button instanceof HTMLInputElement ? button.value : button.getAttribute("aria-label")?.trim() || (button.getAttribute("aria-labelledby") ?? "").split(/\s+/).map((id) => document.getElementById(id)?.textContent ?? "").join(" ").trim() || (button.textContent ?? "") || button.getAttribute("title") || "").trim();
+          return button.matches("input[type='submit']") || type === "submit" || button instanceof HTMLButtonElement && !type && button.form !== null || submitName.test(text);
+        };
+        const buttonsIn = (container) => [
+          ...[...container.querySelectorAll("button, input[type='submit'], input[type='button'], [role='button']")].filter((control) => !(container instanceof HTMLFormElement) || !("form" in control) || control.form === null || control.form === container),
+          ...container instanceof HTMLFormElement ? [...container.elements].filter((control) => !container.contains(control) && (control instanceof HTMLButtonElement || control instanceof HTMLInputElement && ["submit", "button"].includes(control.type))) : []
+        ];
+        const fieldsIn = (container) => [
+          ...[...container.querySelectorAll(anyField)].filter((control) => !(container instanceof HTMLFormElement) || !("form" in control) || control.form === null || control.form === container),
+          ...container instanceof HTMLFormElement ? [...container.elements].filter((control) => !container.contains(control) && control.matches(anyField)) : []
+        ].filter((field) => shown(field) && !field.parentElement?.closest(multiline) && !(field.matches("input") && field.closest(multiline)));
+        const findings = [];
+        const seen = new Set;
+        let measured = 0;
+        for (const field of root.querySelectorAll(multiline)) {
+          if (!shown(field) || field.parentElement?.closest(multiline))
+            continue;
+          let container = (field instanceof HTMLTextAreaElement ? field.form : null) ?? field.closest("form");
+          for (let node = field.parentElement;!container && node; node = node.parentElement) {
+            if (buttonsIn(node).some(isSubmit))
+              container = node;
+            if (node === root)
+              break;
+          }
+          if (!container || seen.has(container))
+            continue;
+          seen.add(container);
+          const fields = fieldsIn(container);
+          const buttons = buttonsIn(container).filter(isSubmit);
+          if (fields.length !== 1 || fields[0] !== field || buttons.length !== 1)
+            continue;
+          measured++;
+          const a = field.getBoundingClientRect();
+          const b = buttons[0].getBoundingClientRect();
+          const dx = Math.max(0, b.left - a.right, a.left - b.right);
+          const dy = Math.max(0, b.top - a.bottom, a.top - b.bottom);
+          const distance = Math.hypot(dx, dy);
+          if (distance > 16) {
+            findings.push({
+              message: `the submit button is ${distance.toFixed(0)}px from the field it submits; limit 16px`,
+              element: name(buttons[0])
+            });
+          }
+        }
+        return { measured, findings };
+      });
+      if (outcome.measured === 0)
+        return {
+          status: "not-applicable",
+          reason: "No container holds one multi-line field and one submit button."
+        };
+      return done3(outcome.findings);
     }
   }
 ];
@@ -19015,39 +19515,113 @@ ${"x".repeat(200)}`);
             const rect = element.getBoundingClientRect();
             return text.length > 0 && text.length <= 24 && rect.height >= 8 && rect.width >= 8 && rect.height <= 40 && style.visibility !== "hidden";
           });
+          const visuallyHidden = (title) => {
+            for (let element = title;element && element !== document.body; element = element.parentElement) {
+              const style = getComputedStyle(element);
+              if (style.display === "contents")
+                continue;
+              const rect = element.getBoundingClientRect();
+              const clips = style.overflowX !== "visible" || style.overflowY !== "visible";
+              if (clips && (rect.width <= 1 || rect.height <= 1))
+                return true;
+              const positioned = style.position === "absolute" || style.position === "fixed";
+              if (positioned && style.clip.startsWith("rect("))
+                return true;
+              if (/inset\(\s*(50|100)%/.test(style.clipPath))
+                return true;
+            }
+            return false;
+          };
           const titles = [
             ...root.querySelectorAll("h1,h2,h3,h4,h5,h6,[role=heading],b,strong,[class*=title i]")
           ].filter((title) => {
             const rect = title.getBoundingClientRect();
-            return rect.width > 0 && rect.height > 0 && getComputedStyle(title).visibility !== "hidden" && !!title.textContent?.trim();
+            return rect.width > 0 && rect.height > 0 && getComputedStyle(title).visibility !== "hidden" && !!title.textContent?.trim() && !visuallyHidden(title);
           });
-          const out = [];
-          for (const badge of badges) {
+          const overlapOf = (badge, node) => {
             const badgeRect = badge.getBoundingClientRect();
-            for (const title of titles) {
-              if (badge.contains(title) || title.contains(badge))
-                continue;
-              const walker = document.createTreeWalker(title, NodeFilter.SHOW_TEXT);
-              let reported = false;
-              for (let node = walker.nextNode();node && !reported; node = walker.nextNode()) {
-                if (!node.textContent?.trim() || badge.contains(node))
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            for (const line of range.getClientRects()) {
+              const left = Math.max(line.left, badgeRect.left);
+              const top = Math.max(line.top, badgeRect.top);
+              const width = Math.min(line.right, badgeRect.right) - left;
+              const height = Math.min(line.bottom, badgeRect.bottom) - top;
+              if (width > 0 && height > 0 && width * height > 0.5)
+                return {
+                  width,
+                  height,
+                  x: left + width / 2,
+                  y: top + height / 2
+                };
+            }
+            return null;
+          };
+          const paints = (element) => {
+            const style = getComputedStyle(element);
+            return !/^(transparent|rgba\(.*,\s*0\))$/.test(style.backgroundColor) || style.backgroundImage !== "none";
+          };
+          const seenTogether = (badge, title, x, y) => {
+            const stack = document.elementsFromPoint(x, y);
+            const atBadge = stack.findIndex((element) => badge.contains(element));
+            const atTitle = stack.findIndex((element) => title.contains(element));
+            if (atBadge < 0 || atTitle < 0)
+              return false;
+            const upper = atBadge < atTitle ? badge : title;
+            return !stack.slice(Math.min(atBadge, atTitle) + 1, Math.max(atBadge, atTitle)).some((element) => !upper.contains(element) && paints(element));
+          };
+          const scrolled = new Map;
+          const startX = scrollX;
+          const startY = scrollY;
+          const bringIntoView = (title) => {
+            for (let element = title.parentElement;element; element = element.parentElement)
+              if (!scrolled.has(element))
+                scrolled.set(element, [
+                  element.scrollLeft,
+                  element.scrollTop
+                ]);
+            title.scrollIntoView({
+              block: "center",
+              inline: "nearest",
+              behavior: "instant"
+            });
+          };
+          const throughPointer = document.createElement("style");
+          throughPointer.textContent = "*,*::before,*::after{pointer-events:auto!important}";
+          document.head.append(throughPointer);
+          const out = [];
+          try {
+            for (const badge of badges) {
+              for (const title of titles) {
+                if (badge.contains(title) || title.contains(badge))
                   continue;
-                const range = document.createRange();
-                range.selectNodeContents(node);
-                for (const line of range.getClientRects()) {
-                  const width = Math.min(line.right, badgeRect.right) - Math.max(line.left, badgeRect.left);
-                  const height = Math.min(line.bottom, badgeRect.bottom) - Math.max(line.top, badgeRect.top);
-                  if (width > 0 && height > 0 && width * height > 0.5) {
-                    out.push({
-                      message: `badge overlaps a title line of "${node.textContent.trim().slice(0, 30)}" by ${Math.round(width)} x ${Math.round(height)} px (limit 0)`,
-                      element: name(badge)
-                    });
-                    reported = true;
-                    break;
+                const walker = document.createTreeWalker(title, NodeFilter.SHOW_TEXT);
+                let reported = false;
+                for (let node = walker.nextNode();node && !reported; node = walker.nextNode()) {
+                  if (!node.textContent?.trim() || badge.contains(node))
+                    continue;
+                  let overlap = overlapOf(badge, node);
+                  if (!overlap)
+                    continue;
+                  if (!seenTogether(badge, title, overlap.x, overlap.y)) {
+                    bringIntoView(title);
+                    overlap = overlapOf(badge, node);
+                    if (!overlap || !seenTogether(badge, title, overlap.x, overlap.y))
+                      continue;
                   }
+                  out.push({
+                    message: `badge overlaps a title line of "${node.textContent.trim().slice(0, 30)}" by ${Math.round(overlap.width)} x ${Math.round(overlap.height)} px (limit 0)`,
+                    element: name(badge)
+                  });
+                  reported = true;
                 }
               }
             }
+          } finally {
+            throughPointer.remove();
+            for (const [element, [left, top]] of scrolled)
+              element.scrollTo({ left, top, behavior: "instant" });
+            scrollTo({ left: startX, top: startY, behavior: "instant" });
           }
           return { count: badges.length, findings: out };
         });
@@ -24899,7 +25473,26 @@ var allProbes = [
 ].sort((a, b) => a.id.localeCompare(b.id));
 
 // src/cli/run-probes.ts
+var refusedResizes = new WeakMap;
+function holdContextWidth(browser, page) {
+  const target = browser;
+  const newContext = browser.newContext.bind(browser);
+  const newPage = browser.newPage.bind(browser);
+  const held = () => page.viewportSize() ?? undefined;
+  target.newContext = (contextOptions = {}) => newContext({ ...contextOptions, viewport: held() ?? contextOptions.viewport });
+  target.newPage = (pageOptions = {}) => newPage({ ...pageOptions, viewport: held() ?? pageOptions.viewport });
+  return () => {
+    delete target.newContext;
+    delete target.newPage;
+  };
+}
 async function reachState(page, url, options) {
+  if (options.fixedWidth)
+    page.setViewportSize = async (size) => {
+      const current = page.viewportSize();
+      if (!current || size.height !== current.height && size.width > size.height !== current.width > current.height)
+        refusedResizes.set(page, (refusedResizes.get(page) ?? 0) + 1);
+    };
   const watch = watchRequests(page);
   try {
     await page.goto(url, { waitUntil: "load" });
@@ -24918,7 +25511,7 @@ async function reachState(page, url, options) {
 }
 var titleOf = (id) => defects.find((defect) => defect.id === id)?.title ?? "";
 function resolveFrom(directory) {
-  const requireFrom = createRequire(join2(directory, "package.json"));
+  const requireFrom = createRequire(join3(directory, "package.json"));
   const beside = (entry) => () => createRequire(requireFrom.resolve(entry))("playwright");
   const attempts = [
     () => requireFrom("playwright"),
@@ -24971,6 +25564,7 @@ async function runProbe(browser, shared, probe, url, options) {
     viewport: { width: options.width, height: options.height },
     colorScheme: options.colorScheme
   }) : shared;
+  const release = options.fixedWidth ? holdContextWidth(browser, page) : undefined;
   try {
     if (page !== shared) {
       const unreached = await reachState(page, url, options);
@@ -24990,7 +25584,14 @@ async function runProbe(browser, shared, probe, url, options) {
         reason: `scope ${options.scope} matched ${count} elements; expected one`
       };
     const scope = matches.first();
-    return await probe.run({ page, scope, mode: "page", stepped: Boolean(options.steps?.length) });
+    const before = refusedResizes.get(page) ?? 0;
+    const result = await probe.run({ page, scope, mode: "page", stepped: Boolean(options.steps?.length) });
+    if (result.status === "pass" && (refusedResizes.get(page) ?? 0) > before)
+      return {
+        status: "not-verified",
+        reason: `A canvas board has one width (${options.width} px). This check rotates the viewport, so it could not run.`
+      };
+    return result;
   } catch (error) {
     return {
       status: "not-verified",
@@ -24998,6 +25599,7 @@ async function runProbe(browser, shared, probe, url, options) {
 `)[0]}`
     };
   } finally {
+    release?.();
     if (page !== shared)
       await page.close();
   }
@@ -25047,6 +25649,8 @@ Commands:
              [--require-probe <page>=<ids>] (repeat per page)
              [--same-frame <page>,<page>,...] (repeat per group of pages that must share a main column)
              [--base <git ref>] [--out <folder>]
+             [--board <file>.dc.html@<width>] (repeat per Claude Design canvas board; its own width is its only width)
+             [--board-root <folder>] (the design's folder, default .) [--runtime <support.js>]
   verdict    --record <folder> --cell <id> --result ok|problem --note "<one line>"
   reference  --record <folder> --path <what you are about to open>
   compare    --base <record folder> --candidate <record folder>
@@ -25061,12 +25665,17 @@ Give the same URL a second --page name for each state, and its own steps.
 A page taller than the viewport is also written as viewport-height slices. Read the slices, not only the
 full-page image: a tall image is scaled down when a model reads it.
 
+A canvas board has no URL of its own. --board serves --board-root on a loopback port and captures each board at
+its own width, with its own runtime and styles. The canvas host's support.js is not in the design's files, so
+pass --runtime <a copy of it> unless the folder holds one. Boards take --step, --ready, --rules and --category
+under the board's name, such as --step NarrowBrainDump=click:button.
+
 The record folder defaults to .loupe/verify/<time> and is printed by capture.`;
 var run = (command, args) => {
   const result = spawnSync(command, args, { encoding: "utf8" });
   return result.status === 0 ? result.stdout.trim() : null;
 };
-var readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
+var readJson = (path) => JSON.parse(readFileSync2(path, "utf8"));
 var writeJson = (path, value) => writeFileSync2(path, `${JSON.stringify(value, null, 2)}
 `);
 function checkoutAt(directory) {
@@ -25150,10 +25759,14 @@ function parseRequiredProbes(entries, names) {
 }
 async function capture(values) {
   const pages = parsePages(values.page ?? []);
-  if (pages.length === 0) {
-    console.error("capture needs at least one --page <name>=<url>.");
+  const boards = parseBoards(values.board ?? []);
+  if (pages.length === 0 && boards.length === 0) {
+    console.error("capture needs at least one --page <name>=<url> or --board <file>.dc.html@<width>.");
     return 2;
   }
+  const boardWidths = new Map(boards.map((board) => [board.name, board.widths]));
+  for (const board of boards)
+    pages.push({ name: board.name, url: `board:${board.file}` });
   const names = pages.map((page) => page.name);
   if (new Set(names).size !== names.length)
     throw new Error("Each --page needs a distinct name.");
@@ -25169,6 +25782,8 @@ async function capture(values) {
       return 2;
     }
   }
+  const boardsOnly = boards.length > 0 && pages.every((page) => boardWidths.has(page.name));
+  const boardRoot = values["board-root"] ?? ".";
   const tier = values.tier === "full" ? "full" : "quick";
   const widths = values.widths ? String(values.widths).split(",").map(Number) : tier === "full" ? fullWidths : quickWidths;
   const themes = (values.themes ? String(values.themes) : tier === "full" ? "light,dark" : "light").split(",").map((theme) => theme.trim());
@@ -25204,18 +25819,36 @@ async function capture(values) {
     weakenedChecks = findWeakenedChecks(diff);
   }
   const createdAt = new Date().toISOString();
-  const folder = resolve(values.out ?? join3(".loupe", "verify", createdAt.replaceAll(":", "-")));
+  const folder = resolve2(values.out ?? join4(".loupe", "verify", createdAt.replaceAll(":", "-")));
   mkdirSync(folder, { recursive: true });
   if (readdirSync(folder).length !== 0) {
     console.error("Choose a new or empty output folder. Each capture needs its own record and verdicts.");
     return 2;
   }
-  mkdirSync(join3(folder, "captures"));
-  mkdirSync(join3(folder, "boxes"));
+  mkdirSync(join4(folder, "captures"));
+  mkdirSync(join4(folder, "boxes"));
   const origins = [
-    ...new Set(pages.filter((page) => page.url.startsWith("http")).map((page) => new URL(page.url).origin))
+    ...new Set(pages.filter((page) => page.url.startsWith("http") && !boardWidths.has(page.name)).map((page) => new URL(page.url).origin))
   ];
   const listeners = Object.fromEntries(origins.map((origin) => [origin, findListener(origin, checkout)]));
+  let boardServer;
+  if (boards.length) {
+    boardServer = await serveBoards(boardRoot, values.runtime);
+    for (const page of pages)
+      if (page.url.startsWith("board:")) {
+        const file = page.url.slice("board:".length);
+        if (!existsSync2(resolve2(boardRoot, file))) {
+          await boardServer.close();
+          throw new Error(`Board ${file} is not in ${boardRoot}.`);
+        }
+        page.url = `${boardServer.origin}/${file.split("/").map(encodeURIComponent).join("/")}`;
+      }
+    origins.push(boardServer.origin);
+    listeners[boardServer.origin] = {
+      checked: false,
+      reason: "the board files are served by this capture itself, from --board-root"
+    };
+  }
   const servedDirectories = Object.values(listeners).flatMap((listener) => listener.checked ? [listener.directory] : []);
   const servedCheckout = Object.values(listeners).find((listener) => listener.checked && listener.checkout && listener.commit);
   if (!workingCheckout && servedCheckout?.checked && servedCheckout.checkout && servedCheckout.commit) {
@@ -25226,14 +25859,16 @@ async function capture(values) {
       if (listener.checked)
         listener.inCheckout = within(checkout, listener.directory);
   }
-  const { chromium } = loadPlaywright(servedDirectories);
-  const browser = await chromium.launch({ headless: true });
   const cells = [];
   const probeRuns = [];
+  let closeBrowser;
   try {
+    const { chromium } = loadPlaywright(servedDirectories);
+    const browser = await chromium.launch({ headless: true });
+    closeBrowser = () => browser.close();
     for (const page of pages)
       for (const theme of themes)
-        for (const width of widths) {
+        for (const width of boardWidths.get(page.name) ?? widths) {
           const cell = await captureCell(browser, folder, { ...page, readySelector: ready.get(page.name), steps: steps.get(page.name) }, width, theme);
           cells.push(cell);
           console.error(`captured ${cell.id}`);
@@ -25254,7 +25889,8 @@ async function capture(values) {
         height: captureHeight,
         colorScheme: cell.theme,
         readySelector: ready.get(cell.page),
-        steps: steps.get(cell.page)
+        steps: steps.get(cell.page),
+        fixedWidth: boardWidths.has(cell.page)
       });
       const exitCode = probeExitCode(rows);
       probeRuns.push({
@@ -25294,7 +25930,8 @@ async function capture(values) {
       ...sameFrame.length ? { sameFrame } : {},
       weakenedChecks,
       notVerified: coverageGaps({
-        widths,
+        widths: boardsOnly ? [] : widths,
+        boardsOnly,
         themes,
         probesSelected: probeRuns.length > 0,
         defaultProbes: defaultSelection,
@@ -25302,18 +25939,19 @@ async function capture(values) {
         steppedPages: [...steps.keys()]
       })
     };
-    writeJson(join3(folder, "record.json"), record);
-    writeJson(join3(folder, "ledger.json"), emptyLedger());
+    writeJson(join4(folder, "record.json"), record);
+    writeJson(join4(folder, "ledger.json"), emptyLedger());
   } finally {
-    await browser.close();
+    await closeBrowser?.();
+    await boardServer?.close();
   }
   console.log(folder);
   console.log(`
 Cells to judge cold, one verdict each, before opening any reference:`);
   for (const cell of cells) {
-    console.log(`  ${cell.id}  ${join3(folder, cell.capture)}`);
+    console.log(`  ${cell.id}  ${join4(folder, cell.capture)}`);
     for (const slice of cell.slices ?? [])
-      console.log(`    slice at ${slice.top} px  ${join3(folder, slice.capture)}`);
+      console.log(`    slice at ${slice.top} px  ${join4(folder, slice.capture)}`);
     for (const step of cell.steps ?? [])
       if (!step.ok)
         console.log(`    step failed: ${step.action}: ${step.error}`);
@@ -25324,13 +25962,13 @@ Read every slice of a cell before its verdict. The full-page image shows the lay
   return 0;
 }
 function loadRecord(folder) {
-  const recordPath = join3(folder, "record.json");
-  if (!existsSync(recordPath))
+  const recordPath = join4(folder, "record.json");
+  if (!existsSync2(recordPath))
     throw new Error(`No record.json in ${folder}. Run capture first.`);
-  const ledgerPath = join3(folder, "ledger.json");
+  const ledgerPath = join4(folder, "ledger.json");
   return {
     record: readJson(recordPath),
-    ledger: existsSync(ledgerPath) ? readJson(ledgerPath) : emptyLedger()
+    ledger: existsSync2(ledgerPath) ? readJson(ledgerPath) : emptyLedger()
   };
 }
 function verdict14(values) {
@@ -25349,7 +25987,7 @@ function verdict14(values) {
     return 2;
   }
   ledger.verdicts[cell] = { result, note, at: new Date().toISOString() };
-  writeJson(join3(folder, "ledger.json"), ledger);
+  writeJson(join4(folder, "ledger.json"), ledger);
   const left = record.cells.filter((candidate) => !ledger.verdicts[candidate.id]).length;
   console.log(`${cell}: ${result}. ${left} cell${left === 1 ? "" : "s"} left to judge.`);
   return 0;
@@ -25368,7 +26006,7 @@ function reference(values) {
     return 1;
   }
   ledger.references.push({ path, at: new Date().toISOString() });
-  writeJson(join3(folder, "ledger.json"), ledger);
+  writeJson(join4(folder, "ledger.json"), ledger);
   console.log(`Recorded. Open ${path} now.`);
   return 0;
 }
@@ -25388,7 +26026,7 @@ function compare(values) {
       lines.push(`- ${cell.id}: identical to the base.`);
       continue;
     }
-    const read = (folder) => readJson(join3(folder, "boxes", `${cell.id}.json`)).boxes;
+    const read = (folder) => readJson(join4(folder, "boxes", `${cell.id}.json`)).boxes;
     const changes = diffBoxes(read(baseFolder), read(candidateFolder));
     lines.push(`- ${cell.id}: pixels differ; ${changes.length} box${changes.length === 1 ? "" : "es"} changed.`);
     for (const change of changes.slice(0, 40))
@@ -25396,7 +26034,7 @@ function compare(values) {
     if (changes.length > 40)
       lines.push(`  - and ${changes.length - 40} more (see the box maps).`);
   }
-  writeFileSync2(join3(candidateFolder, "comparison.md"), `${lines.join(`
+  writeFileSync2(join4(candidateFolder, "comparison.md"), `${lines.join(`
 `)}
 `);
   console.log(lines.join(`
@@ -25429,32 +26067,32 @@ function check(values) {
     readiness.blockers.push("Capture again from a clean checkout at a stable revision for an exact-revision report.");
   }
   for (const cell of record.cells) {
-    const expected = join3("captures", `${cell.id}.png`);
+    const expected = join4("captures", `${cell.id}.png`);
     if (!/^[\w.@-]+$/.test(cell.id) || cell.capture !== expected) {
       readiness.blockers.push(`${cell.id}: invalid capture path.`);
       continue;
     }
-    const path = join3(folder, expected);
-    if (!statSync(path, { throwIfNoEntry: false })?.isFile()) {
+    const path = join4(folder, expected);
+    if (!statSync2(path, { throwIfNoEntry: false })?.isFile()) {
       readiness.blockers.push(`${cell.id}: capture is missing.`);
-    } else if (createHash2("sha256").update(readFileSync(path)).digest("hex") !== cell.sha256) {
+    } else if (createHash2("sha256").update(readFileSync2(path)).digest("hex") !== cell.sha256) {
       readiness.blockers.push(`${cell.id}: capture changed after it was recorded.`);
     }
     for (const [index, slice] of (cell.slices ?? []).entries()) {
-      const slicePath = join3("captures", `${cell.id}.slice-${String(index + 1).padStart(2, "0")}.png`);
-      const file = join3(folder, slicePath);
-      if (slice.capture !== slicePath || !statSync(file, { throwIfNoEntry: false })?.isFile())
+      const slicePath = join4("captures", `${cell.id}.slice-${String(index + 1).padStart(2, "0")}.png`);
+      const file = join4(folder, slicePath);
+      if (slice.capture !== slicePath || !statSync2(file, { throwIfNoEntry: false })?.isFile())
         readiness.blockers.push(`${cell.id}: slice ${index + 1} is missing.`);
-      else if (createHash2("sha256").update(readFileSync(file)).digest("hex") !== slice.sha256)
+      else if (createHash2("sha256").update(readFileSync2(file)).digest("hex") !== slice.sha256)
         readiness.blockers.push(`${cell.id}: slice ${index + 1} changed after it was recorded.`);
     }
   }
   readiness.ready = readiness.blockers.length === 0;
-  const comparisonPath = join3(folder, "comparison.md");
-  const comparisons = existsSync(comparisonPath) ? readFileSync(comparisonPath, "utf8").trimEnd().split(`
+  const comparisonPath = join4(folder, "comparison.md");
+  const comparisons = existsSync2(comparisonPath) ? readFileSync2(comparisonPath, "utf8").trimEnd().split(`
 `) : [];
   const report = renderReport(record, readiness, ledger, comparisons);
-  writeFileSync2(join3(folder, "report.md"), report);
+  writeFileSync2(join4(folder, "report.md"), report);
   console.log(report);
   return readiness.ready ? 0 : 1;
 }
@@ -25464,6 +26102,9 @@ async function main() {
     args: rest,
     options: {
       page: { type: "string", multiple: true },
+      board: { type: "string", multiple: true },
+      "board-root": { type: "string" },
+      runtime: { type: "string" },
       tier: { type: "string" },
       widths: { type: "string" },
       themes: { type: "string" },
