@@ -2395,7 +2395,7 @@ var defects_default = [
     fix: "Put the badge in the flow beside the title and let the row wrap, so neither covers the other.",
     detection: {
       tier: "dom",
-      check: "At 320px, render each card with a very long title and the badge, then compute the intersection of the badge rect and each title line Range rect.",
+      check: "At 320px, render each card with a very long title and the badge, then compute the intersection of the badge rect and each title line Range rect. Count it only where both are painted: the badge and the title are in the hit stack at the intersection's centre with no other surface, such as a sheet or a sticky bar, between them. Skip visually hidden titles.",
       threshold: "Intersection area is 0 px squared for every title line.",
       question: null,
       alternatives: []
@@ -4125,6 +4125,62 @@ var defects_default = [
       tier: "dom",
       check: "In every block of visible text, including pre and code with `white-space: pre-wrap`, find each run of closing punctuation (a comma, full stop, semicolon, colon, closing bracket, brace or parenthesis, or a quote) and use `Range.getClientRects` on its characters and on the visible character before and after it. At 320px as well as at desktop width, fail a run that starts a rendered line and ends it. A run that starts a line because the source put it there (a `}` after a newline in preformatted text, or after a `<br>`) is not a failure.",
       threshold: "Zero rendered lines whose only visible content is closing punctuation and that the source did not start itself.",
+      question: null,
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-280",
+    category: "controls",
+    title: "Actions scattered across one container",
+    why: "The card's buttons sit on a different left edge and a different right edge in each row, so the eye has no line to follow and has to hunt for the next action.",
+    fix: "Put a container's actions in one group on one alignment line: a single row at the end of the container, or a stack that shares one left edge. Keep icon-only controls such as a menu button out of the count.",
+    detection: {
+      tier: "dom",
+      check: "For each container (form, fieldset, section, article, dialog, group or framed box), collect its visible actions that have a text label (button, input[type=submit|button], [role=button]), skipping icon-only controls, fixed or absolute boxes and anything in a nav, table, toolbar, menu or tab list. Group them into rows by vertical overlap, and take each row's leftmost and rightmost edge.",
+      threshold: "A container with actions in two or more rows has every row start at one left edge (within 2px) or end at one right edge (within 2px).",
+      question: null,
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-281",
+    category: "forms",
+    title: "A send button stranded from the box it submits",
+    why: "The button sits on its own row far below the composer, or off to one side, so it doesn't read as the end of that input and the person looks for how to send.",
+    fix: "Attach the button to the composer: inside the field's frame, on the same row beside it, or directly under it on one of its edges, within 16px.",
+    detection: {
+      tier: "dom",
+      check: "For each form or container that holds exactly one field, a multi-line one (textarea, [contenteditable] or [role=textbox]), and exactly one submit action (type=submit, or a name that starts with send, post, reply, comment, submit, add, ask or save), measure the distance between the field's border box and the button's border box.",
+      threshold: "The button overlaps the field, or the distance between their border boxes is 16px or less.",
+      question: null,
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-283",
+    category: "alignment",
+    title: "A bordered box around every row of a list",
+    why: "Every item of one list draws its own border or shadow, so a plain list of rows reads as a stack of separate cards and adds a frame for each item.",
+    fix: "Frame the list once and separate the rows with a divider line, or drop the frames and keep the spacing. Keep a frame on each item only when the item is a card with its own content, or a choice that shows it is selected.",
+    detection: {
+      tier: "dom",
+      check: "For each parent, take its visible children that share one tag and one class, sit in one column on one left edge, and are 96px tall or less. Skip a child that holds a checkbox or radio, or an image larger than 48px, and any table or grid with more than one column. Count the children that draw a border on three or more sides or an outer shadow.",
+      threshold: "No list of 3 or more such rows has every row drawing its own frame.",
+      question: null,
+      alternatives: []
+    }
+  },
+  {
+    id: "UI-284",
+    category: "alignment",
+    title: "A description indented past its label",
+    why: "The description under a checkbox label starts to the right of the label's own text, so the extra indent reads as a second level that nothing else in the list has.",
+    fix: "Start the description at the label's left edge, the same line the label text starts on, so the checkbox and its two lines of text make one block.",
+    detection: {
+      tier: "dom",
+      check: "For each checkbox, radio or switch, take the left edge of its label text (the first rendered line of its label, not counting the control) and the left edge of its description (the visible elements named by aria-describedby, or the label's own element that sits below the label text). Compare them when the description is below the label.",
+      threshold: "The description's left edge is no more than 2px to the right of the label text's left edge.",
       question: null,
       alternatives: []
     }
@@ -5858,6 +5914,176 @@ var probes2 = [
           reason: "No group heading with rows beneath it in scope."
         };
       return verdict2(findings);
+    }
+  },
+  {
+    id: "UI-283",
+    tier: "dom",
+    calibration: { representable: true },
+    async run({ scope }) {
+      const outcome = await scope.evaluate((root) => {
+        const name = (element) => `${element.tagName.toLowerCase()}${element.getAttribute("class") ? `.${String(element.getAttribute("class")).trim().split(/\s+/).join(".")}` : ""}`;
+        const sides = ["Top", "Right", "Bottom", "Left"];
+        const alpha = (color) => {
+          if (color === "transparent")
+            return 0;
+          const slash = color.match(/\/\s*([\d.]+)(%?)\s*\)$/);
+          if (slash)
+            return parseFloat(slash[1]) / (slash[2] === "%" ? 100 : 1);
+          const parts = color.match(/\(([^)]*)\)/)?.[1]?.split(",") ?? [];
+          return parts.length > 3 ? parseFloat(parts[3]) : 1;
+        };
+        const framed = (element) => {
+          const style = getComputedStyle(element);
+          const record = style;
+          const bordered = sides.filter((side) => parseFloat(record[`border${side}Width`]) > 0 && !["none", "hidden"].includes(record[`border${side}Style`]) && alpha(record[`border${side}Color`]) > 0).length;
+          if (bordered >= 3)
+            return true;
+          if (style.boxShadow === "none")
+            return false;
+          return style.boxShadow.split(/,(?![^(]*\))/).some((shadow) => {
+            if (/\binset\b/.test(shadow))
+              return false;
+            const color = shadow.match(/[a-z-]+\([^)]*\)|transparent/)?.[0];
+            if (color !== undefined && alpha(color) <= 0)
+              return false;
+            const [x = 0, y = 0, blur = 0, spread = 0] = (shadow.replace(/[a-z-]+\([^)]*\)/, "").match(/-?[\d.]+px/g) ?? []).map(parseFloat);
+            if (blur === 0 && spread === 0)
+              return x !== 0 && y !== 0;
+            return x === 0 && y === 0 && blur === 0 ? spread > 0 : blur > 0 || spread > 0;
+          });
+        };
+        const shown = (element) => {
+          const rect = element.getBoundingClientRect();
+          const position = getComputedStyle(element).position;
+          return element.checkVisibility({ visibilityProperty: true }) && rect.width > 0 && rect.height > 0 && position !== "absolute" && position !== "fixed";
+        };
+        const choiceSelector = "input[type='checkbox'], input[type='radio'], [role='checkbox'], [role='radio'], [role='option']";
+        const isRow = (element) => !element.matches("tr, td, th, label") && element.getBoundingClientRect().height <= 96 && !element.matches(choiceSelector) && !element.querySelector(choiceSelector) && ![...element.querySelectorAll("img, picture, video, canvas, svg")].some((media) => {
+          const rect = media.getBoundingClientRect();
+          return rect.width > 48 || rect.height > 48;
+        });
+        const findings = [];
+        let measured = 0;
+        for (const parent of [root, ...root.querySelectorAll("*")]) {
+          if (parent.matches("table, thead, tbody, tfoot, tr"))
+            continue;
+          const kids = [...parent.children].filter(shown).map((child) => child.getBoundingClientRect());
+          if (kids.some((a, index) => kids.slice(index + 1).some((b) => Math.abs(a.left - b.left) > 2 && a.top < b.bottom - 1 && b.top < a.bottom - 1)))
+            continue;
+          const groups = new Map;
+          for (const child of parent.children) {
+            if (!shown(child))
+              continue;
+            const key = `${child.tagName}|${child.getAttribute("class") ?? ""}`;
+            groups.set(key, [...groups.get(key) ?? [], child]);
+          }
+          for (const items of groups.values()) {
+            const rows = items.filter(isRow);
+            if (rows.length < 3 || rows.length !== items.length)
+              continue;
+            const rects = rows.map((row) => row.getBoundingClientRect());
+            const oneColumn = rects.every((rect, index) => Math.abs(rect.left - rects[0].left) <= 2 && (index === 0 || rect.top >= rects[index - 1].bottom - 1));
+            if (!oneColumn)
+              continue;
+            measured++;
+            const boxed = rows.filter(framed).length;
+            if (boxed === rows.length) {
+              findings.push({
+                message: `all ${boxed} rows of the list each draw their own border or shadow; limit: not every row of 3 or more`,
+                element: name(parent)
+              });
+            }
+          }
+        }
+        return { measured, findings };
+      });
+      if (outcome.measured === 0)
+        return {
+          status: "not-applicable",
+          reason: "No list of three or more stacked rows in scope."
+        };
+      return verdict2(outcome.findings);
+    }
+  },
+  {
+    id: "UI-284",
+    tier: "dom",
+    calibration: { representable: true },
+    async run({ scope }) {
+      const outcome = await scope.evaluate((root) => {
+        const name = (element) => `${element.tagName.toLowerCase()}${element.id ? `#${element.id}` : ""}`;
+        const shown = (element) => element.checkVisibility({ visibilityProperty: true });
+        const renders = (element) => {
+          let boxed = element;
+          while (boxed && boxed.parentElement && getComputedStyle(boxed).display === "contents")
+            boxed = boxed.parentElement;
+          return boxed !== null && element !== null && getComputedStyle(element).visibility === "visible" && boxed.checkVisibility({ visibilityProperty: true });
+        };
+        const firstLine = (element, skip) => {
+          const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+          for (let node = walker.nextNode();node; node = walker.nextNode()) {
+            if (!node.textContent?.trim())
+              continue;
+            if (!renders(node.parentElement))
+              continue;
+            if (skip.some((other) => other.contains(node)))
+              continue;
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            const rect = [...range.getClientRects()].find((candidate) => candidate.width > 0);
+            if (rect)
+              return { left: rect.left, bottom: rect.bottom };
+          }
+          return null;
+        };
+        const findings = [];
+        let measured = 0;
+        const choices = root.querySelectorAll("input[type='checkbox'], input[type='radio'], [role='checkbox'], [role='radio'], [role='switch']");
+        for (const control of choices) {
+          const label = control.labels?.[0] ?? control.closest("label") ?? (control.id ? document.querySelector(`label[for="${CSS.escape(control.id)}"]`) : null) ?? (control.getAttribute("aria-labelledby") ?? "").split(/\s+/).filter(Boolean).map((id) => document.getElementById(id)).find((element) => element !== null) ?? null;
+          if (!label || !root.contains(label))
+            continue;
+          const described = (control.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean).map((id) => document.getElementById(id)).filter((element) => element !== null);
+          const holdsControl = (element) => element.matches("label, input, select, textarea, button, [role='checkbox'], [role='radio'], [role='switch']") || element.querySelector("input, select, textarea, button, [role='checkbox'], [role='radio'], [role='switch']") !== null;
+          const sibling = label.nextElementSibling;
+          if (described.length === 0 && sibling && !holdsControl(sibling) && renders(sibling) && (sibling.textContent ?? "").trim() !== "")
+            described.push(sibling);
+          if (described.length === 0) {
+            const primary = firstLine(label, [control]);
+            for (const child of label.querySelectorAll("*"))
+              if (child !== control && !child.contains(control) && !control.contains(child) && !holdsControl(child) && getComputedStyle(child).display !== "inline") {
+                const line = firstLine(child, []);
+                if (primary && line && line.bottom > primary.bottom)
+                  described.push(child);
+              }
+          }
+          const descriptions = described.filter((element) => renders(element) && (element.textContent ?? "").trim() !== "");
+          const labelLine = firstLine(label, [control, ...descriptions]);
+          if (!labelLine)
+            continue;
+          for (const description of descriptions) {
+            const line = firstLine(description, []);
+            if (!line || line.bottom <= labelLine.bottom)
+              continue;
+            measured++;
+            const indent = line.left - labelLine.left;
+            if (indent > 2) {
+              findings.push({
+                message: `the description starts ${indent.toFixed(0)}px to the right of its label's text; limit 2px`,
+                element: name(description)
+              });
+            }
+          }
+        }
+        return { measured, findings };
+      });
+      if (outcome.measured === 0)
+        return {
+          status: "not-applicable",
+          reason: "No checkbox, radio or switch has a description under its label."
+        };
+      return verdict2(outcome.findings);
     }
   }
 ];
@@ -8317,6 +8543,141 @@ var probes5 = [
           reason: "No delete or remove control in scope"
         };
       return done(result.findings);
+    }
+  },
+  {
+    id: "UI-280",
+    tier: "dom",
+    calibration: { representable: true },
+    async run({ scope }) {
+      const outcome = await scope.evaluate((root) => {
+        const name = (element) => `${element.tagName.toLowerCase()}${element.getAttribute("class") ? `.${String(element.getAttribute("class")).trim().split(/\s+/).join(".")}` : ""}`;
+        const sides = ["Top", "Right", "Bottom", "Left"];
+        const actions = "button, input[type='submit'], input[type='button'], [role='button']";
+        const containers = "form, fieldset, section, article, dialog, [role='dialog'], [role='alertdialog'], [role='group'], [role='region'], aside, details";
+        const skipped = "nav, table, [role='toolbar'], [role='menu'], [role='menubar'], [role='tablist'], [role='listbox']";
+        const alpha = (color) => {
+          if (color === "transparent")
+            return 0;
+          const slash = color.match(/\/\s*([\d.]+)(%?)\s*\)$/);
+          if (slash)
+            return parseFloat(slash[1]) / (slash[2] === "%" ? 100 : 1);
+          const parts = color.match(/\(([^)]*)\)/)?.[1]?.split(",") ?? [];
+          return parts.length > 3 ? parseFloat(parts[3]) : 1;
+        };
+        const framed = (element) => {
+          const style = getComputedStyle(element);
+          const record = style;
+          const bordered = sides.filter((side) => parseFloat(record[`border${side}Width`]) > 0 && !["none", "hidden"].includes(record[`border${side}Style`]) && alpha(record[`border${side}Color`]) > 0).length;
+          return bordered >= 3 || style.boxShadow !== "none";
+        };
+        const label = (element) => {
+          if (element instanceof HTMLInputElement)
+            return element.value.trim();
+          let text = "";
+          const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+          for (let node = walker.nextNode();node; node = walker.nextNode()) {
+            const owner = node.parentElement;
+            if (!owner)
+              continue;
+            let boxed = owner;
+            while (boxed !== element && getComputedStyle(boxed).display === "contents" && boxed.parentElement)
+              boxed = boxed.parentElement;
+            if (getComputedStyle(owner).visibility !== "visible" || !boxed.checkVisibility({ visibilityProperty: true }))
+              continue;
+            let readable = true;
+            for (let up = owner;up && readable; up = up === element ? null : up.parentElement) {
+              if (up.closest("svg"))
+                readable = false;
+              if (getComputedStyle(up).display === "contents")
+                continue;
+              const box = up.getBoundingClientRect();
+              if (box.width <= 1 || box.height <= 1)
+                readable = false;
+            }
+            if (readable)
+              text += node.textContent ?? "";
+          }
+          return text.trim();
+        };
+        const containerOf = (element) => {
+          for (let node = element.parentElement;node; node = node.parentElement) {
+            if (node.matches(containers) || framed(node))
+              return node;
+            if (node === root)
+              return null;
+          }
+          return null;
+        };
+        const groups = new Map;
+        for (const element of root.querySelectorAll(actions)) {
+          if (!element.checkVisibility({ visibilityProperty: true }) || element.closest(skipped) || label(element) === "")
+            continue;
+          const position = getComputedStyle(element).position;
+          if (position === "fixed" || position === "absolute")
+            continue;
+          const rect = element.getBoundingClientRect();
+          if (rect.width < 1 || rect.height < 1)
+            continue;
+          const container = containerOf(element);
+          if (!container)
+            continue;
+          let floating = false;
+          for (let node = element.parentElement;node && node !== container; node = node.parentElement) {
+            const wrapper = getComputedStyle(node).position;
+            if (wrapper === "fixed" || wrapper === "absolute")
+              floating = true;
+          }
+          if (floating)
+            continue;
+          groups.set(container, [
+            ...groups.get(container) ?? [],
+            { element, rect }
+          ]);
+        }
+        const findings = [];
+        let measured = 0;
+        for (const [container, members] of groups) {
+          if (members.length < 2)
+            continue;
+          measured++;
+          const rows = [];
+          for (const { rect } of [...members].sort((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left)) {
+            const row = rows.find((candidate) => Math.min(candidate.bottom, rect.bottom) - Math.max(candidate.top, rect.top) > 0.5 * Math.min(rect.height, candidate.bottom - candidate.top));
+            if (row) {
+              row.top = Math.min(row.top, rect.top);
+              row.bottom = Math.max(row.bottom, rect.bottom);
+              row.left = Math.min(row.left, rect.left);
+              row.right = Math.max(row.right, rect.right);
+            } else
+              rows.push({
+                top: rect.top,
+                bottom: rect.bottom,
+                left: rect.left,
+                right: rect.right
+              });
+          }
+          if (rows.length < 2)
+            continue;
+          const lefts = rows.map((row) => row.left);
+          const rights = rows.map((row) => row.right);
+          const leftSpread = Math.max(...lefts) - Math.min(...lefts);
+          const rightSpread = Math.max(...rights) - Math.min(...rights);
+          if (leftSpread > 2 && rightSpread > 2) {
+            findings.push({
+              message: `${members.length} actions in ${rows.length} rows start ${leftSpread.toFixed(0)}px apart and end ${rightSpread.toFixed(0)}px apart; limit: one shared left or right edge within 2px`,
+              element: name(container)
+            });
+          }
+        }
+        return { measured, findings };
+      });
+      if (outcome.measured === 0)
+        return {
+          status: "not-applicable",
+          reason: "No container holds two or more labelled actions."
+        };
+      return done(outcome.findings);
     }
   }
 ];
@@ -13250,6 +13611,75 @@ var probes12 = [
         await field.blur();
       }
       return done3(findings);
+    }
+  },
+  {
+    id: "UI-281",
+    tier: "dom",
+    calibration: { representable: true },
+    async run({ scope }) {
+      const outcome = await scope.evaluate((root) => {
+        const name = (element) => `${element.tagName.toLowerCase()}${element.getAttribute("class") ? `.${String(element.getAttribute("class")).trim().split(/\s+/).join(".")}` : ""}`;
+        const multiline = "textarea, [contenteditable=''], [contenteditable='true'], [contenteditable='plaintext-only'], [role='textbox']";
+        const anyField = `${multiline}, input:not([type='hidden']):not([type='checkbox']):not([type='radio']):not([type='submit']):not([type='button']):not([type='reset']):not([type='image']):not([type='file']):not([type='range']):not([type='color']), select`;
+        const submitName = /^(send|post|reply|comment|submit|add|ask|save)\b/i;
+        const shown = (element) => element.checkVisibility({ visibilityProperty: true }) && element.getBoundingClientRect().width > 0;
+        const isSubmit = (button) => {
+          if (!shown(button))
+            return false;
+          const type = button.getAttribute("type")?.toLowerCase();
+          const text = (button instanceof HTMLInputElement ? button.value : button.getAttribute("aria-label")?.trim() || (button.getAttribute("aria-labelledby") ?? "").split(/\s+/).map((id) => document.getElementById(id)?.textContent ?? "").join(" ").trim() || (button.textContent ?? "") || button.getAttribute("title") || "").trim();
+          return button.matches("input[type='submit']") || type === "submit" || button instanceof HTMLButtonElement && !type && button.form !== null || submitName.test(text);
+        };
+        const buttonsIn = (container) => [
+          ...[...container.querySelectorAll("button, input[type='submit'], input[type='button'], [role='button']")].filter((control) => !(container instanceof HTMLFormElement) || !("form" in control) || control.form === null || control.form === container),
+          ...container instanceof HTMLFormElement ? [...container.elements].filter((control) => !container.contains(control) && (control instanceof HTMLButtonElement || control instanceof HTMLInputElement && ["submit", "button"].includes(control.type))) : []
+        ];
+        const fieldsIn = (container) => [
+          ...[...container.querySelectorAll(anyField)].filter((control) => !(container instanceof HTMLFormElement) || !("form" in control) || control.form === null || control.form === container),
+          ...container instanceof HTMLFormElement ? [...container.elements].filter((control) => !container.contains(control) && control.matches(anyField)) : []
+        ].filter((field) => shown(field) && !field.parentElement?.closest(multiline) && !(field.matches("input") && field.closest(multiline)));
+        const findings = [];
+        const seen = new Set;
+        let measured = 0;
+        for (const field of root.querySelectorAll(multiline)) {
+          if (!shown(field) || field.parentElement?.closest(multiline))
+            continue;
+          let container = (field instanceof HTMLTextAreaElement ? field.form : null) ?? field.closest("form");
+          for (let node = field.parentElement;!container && node; node = node.parentElement) {
+            if (buttonsIn(node).some(isSubmit))
+              container = node;
+            if (node === root)
+              break;
+          }
+          if (!container || seen.has(container))
+            continue;
+          seen.add(container);
+          const fields = fieldsIn(container);
+          const buttons = buttonsIn(container).filter(isSubmit);
+          if (fields.length !== 1 || fields[0] !== field || buttons.length !== 1)
+            continue;
+          measured++;
+          const a = field.getBoundingClientRect();
+          const b = buttons[0].getBoundingClientRect();
+          const dx = Math.max(0, b.left - a.right, a.left - b.right);
+          const dy = Math.max(0, b.top - a.bottom, a.top - b.bottom);
+          const distance = Math.hypot(dx, dy);
+          if (distance > 16) {
+            findings.push({
+              message: `the submit button is ${distance.toFixed(0)}px from the field it submits; limit 16px`,
+              element: name(buttons[0])
+            });
+          }
+        }
+        return { measured, findings };
+      });
+      if (outcome.measured === 0)
+        return {
+          status: "not-applicable",
+          reason: "No container holds one multi-line field and one submit button."
+        };
+      return done3(outcome.findings);
     }
   }
 ];
@@ -18265,39 +18695,113 @@ ${"x".repeat(200)}`);
             const rect = element.getBoundingClientRect();
             return text.length > 0 && text.length <= 24 && rect.height >= 8 && rect.width >= 8 && rect.height <= 40 && style.visibility !== "hidden";
           });
+          const visuallyHidden = (title) => {
+            for (let element = title;element && element !== document.body; element = element.parentElement) {
+              const style = getComputedStyle(element);
+              if (style.display === "contents")
+                continue;
+              const rect = element.getBoundingClientRect();
+              const clips = style.overflowX !== "visible" || style.overflowY !== "visible";
+              if (clips && (rect.width <= 1 || rect.height <= 1))
+                return true;
+              const positioned = style.position === "absolute" || style.position === "fixed";
+              if (positioned && style.clip.startsWith("rect("))
+                return true;
+              if (/inset\(\s*(50|100)%/.test(style.clipPath))
+                return true;
+            }
+            return false;
+          };
           const titles = [
             ...root.querySelectorAll("h1,h2,h3,h4,h5,h6,[role=heading],b,strong,[class*=title i]")
           ].filter((title) => {
             const rect = title.getBoundingClientRect();
-            return rect.width > 0 && rect.height > 0 && getComputedStyle(title).visibility !== "hidden" && !!title.textContent?.trim();
+            return rect.width > 0 && rect.height > 0 && getComputedStyle(title).visibility !== "hidden" && !!title.textContent?.trim() && !visuallyHidden(title);
           });
-          const out = [];
-          for (const badge of badges) {
+          const overlapOf = (badge, node) => {
             const badgeRect = badge.getBoundingClientRect();
-            for (const title of titles) {
-              if (badge.contains(title) || title.contains(badge))
-                continue;
-              const walker = document.createTreeWalker(title, NodeFilter.SHOW_TEXT);
-              let reported = false;
-              for (let node = walker.nextNode();node && !reported; node = walker.nextNode()) {
-                if (!node.textContent?.trim() || badge.contains(node))
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            for (const line of range.getClientRects()) {
+              const left = Math.max(line.left, badgeRect.left);
+              const top = Math.max(line.top, badgeRect.top);
+              const width = Math.min(line.right, badgeRect.right) - left;
+              const height = Math.min(line.bottom, badgeRect.bottom) - top;
+              if (width > 0 && height > 0 && width * height > 0.5)
+                return {
+                  width,
+                  height,
+                  x: left + width / 2,
+                  y: top + height / 2
+                };
+            }
+            return null;
+          };
+          const paints = (element) => {
+            const style = getComputedStyle(element);
+            return !/^(transparent|rgba\(.*,\s*0\))$/.test(style.backgroundColor) || style.backgroundImage !== "none";
+          };
+          const seenTogether = (badge, title, x, y) => {
+            const stack = document.elementsFromPoint(x, y);
+            const atBadge = stack.findIndex((element) => badge.contains(element));
+            const atTitle = stack.findIndex((element) => title.contains(element));
+            if (atBadge < 0 || atTitle < 0)
+              return false;
+            const upper = atBadge < atTitle ? badge : title;
+            return !stack.slice(Math.min(atBadge, atTitle) + 1, Math.max(atBadge, atTitle)).some((element) => !upper.contains(element) && paints(element));
+          };
+          const scrolled = new Map;
+          const startX = scrollX;
+          const startY = scrollY;
+          const bringIntoView = (title) => {
+            for (let element = title.parentElement;element; element = element.parentElement)
+              if (!scrolled.has(element))
+                scrolled.set(element, [
+                  element.scrollLeft,
+                  element.scrollTop
+                ]);
+            title.scrollIntoView({
+              block: "center",
+              inline: "nearest",
+              behavior: "instant"
+            });
+          };
+          const throughPointer = document.createElement("style");
+          throughPointer.textContent = "*,*::before,*::after{pointer-events:auto!important}";
+          document.head.append(throughPointer);
+          const out = [];
+          try {
+            for (const badge of badges) {
+              for (const title of titles) {
+                if (badge.contains(title) || title.contains(badge))
                   continue;
-                const range = document.createRange();
-                range.selectNodeContents(node);
-                for (const line of range.getClientRects()) {
-                  const width = Math.min(line.right, badgeRect.right) - Math.max(line.left, badgeRect.left);
-                  const height = Math.min(line.bottom, badgeRect.bottom) - Math.max(line.top, badgeRect.top);
-                  if (width > 0 && height > 0 && width * height > 0.5) {
-                    out.push({
-                      message: `badge overlaps a title line of "${node.textContent.trim().slice(0, 30)}" by ${Math.round(width)} x ${Math.round(height)} px (limit 0)`,
-                      element: name(badge)
-                    });
-                    reported = true;
-                    break;
+                const walker = document.createTreeWalker(title, NodeFilter.SHOW_TEXT);
+                let reported = false;
+                for (let node = walker.nextNode();node && !reported; node = walker.nextNode()) {
+                  if (!node.textContent?.trim() || badge.contains(node))
+                    continue;
+                  let overlap = overlapOf(badge, node);
+                  if (!overlap)
+                    continue;
+                  if (!seenTogether(badge, title, overlap.x, overlap.y)) {
+                    bringIntoView(title);
+                    overlap = overlapOf(badge, node);
+                    if (!overlap || !seenTogether(badge, title, overlap.x, overlap.y))
+                      continue;
                   }
+                  out.push({
+                    message: `badge overlaps a title line of "${node.textContent.trim().slice(0, 30)}" by ${Math.round(overlap.width)} x ${Math.round(overlap.height)} px (limit 0)`,
+                    element: name(badge)
+                  });
+                  reported = true;
                 }
               }
             }
+          } finally {
+            throughPointer.remove();
+            for (const [element, [left, top]] of scrolled)
+              element.scrollTo({ left, top, behavior: "instant" });
+            scrollTo({ left: startX, top: startY, behavior: "instant" });
           }
           return { count: badges.length, findings: out };
         });
@@ -24233,7 +24737,26 @@ async function runSteps(page, steps) {
 }
 
 // src/cli/run-probes.ts
+var refusedResizes = new WeakMap;
+function holdContextWidth(browser, page) {
+  const target = browser;
+  const newContext = browser.newContext.bind(browser);
+  const newPage = browser.newPage.bind(browser);
+  const held = () => page.viewportSize() ?? undefined;
+  target.newContext = (contextOptions = {}) => newContext({ ...contextOptions, viewport: held() ?? contextOptions.viewport });
+  target.newPage = (pageOptions = {}) => newPage({ ...pageOptions, viewport: held() ?? pageOptions.viewport });
+  return () => {
+    delete target.newContext;
+    delete target.newPage;
+  };
+}
 async function reachState(page, url, options) {
+  if (options.fixedWidth)
+    page.setViewportSize = async (size) => {
+      const current = page.viewportSize();
+      if (!current || size.height !== current.height && size.width > size.height !== current.width > current.height)
+        refusedResizes.set(page, (refusedResizes.get(page) ?? 0) + 1);
+    };
   const watch = watchRequests(page);
   try {
     await page.goto(url, { waitUntil: "load" });
@@ -24299,6 +24822,7 @@ async function runProbe(browser, shared, probe, url, options) {
     viewport: { width: options.width, height: options.height },
     colorScheme: options.colorScheme
   }) : shared;
+  const release = options.fixedWidth ? holdContextWidth(browser, page) : undefined;
   try {
     if (page !== shared) {
       const unreached = await reachState(page, url, options);
@@ -24318,7 +24842,14 @@ async function runProbe(browser, shared, probe, url, options) {
         reason: `scope ${options.scope} matched ${count} elements; expected one`
       };
     const scope = matches.first();
-    return await probe.run({ page, scope, mode: "page", stepped: Boolean(options.steps?.length) });
+    const before = refusedResizes.get(page) ?? 0;
+    const result = await probe.run({ page, scope, mode: "page", stepped: Boolean(options.steps?.length) });
+    if (result.status === "pass" && (refusedResizes.get(page) ?? 0) > before)
+      return {
+        status: "not-verified",
+        reason: `A canvas board has one width (${options.width} px). This check rotates the viewport, so it could not run.`
+      };
+    return result;
   } catch (error) {
     return {
       status: "not-verified",
@@ -24326,6 +24857,7 @@ async function runProbe(browser, shared, probe, url, options) {
 `)[0]}`
     };
   } finally {
+    release?.();
     if (page !== shared)
       await page.close();
   }
