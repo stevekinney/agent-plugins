@@ -6599,7 +6599,9 @@ var probes2 = [
           return { left: box.left + left, right: box.right - right };
         };
         const divider = (element) => rule(element, "::after") ?? rule(element);
-        for (const current of root.querySelectorAll(currentSelector)) {
+        for (const current of [root, ...root.querySelectorAll(currentSelector)]) {
+          if (current === root && !root.matches(currentSelector))
+            continue;
           const row = current.closest('li,[role="listitem"]');
           const list = row?.parentElement;
           if (!row || !list || !visible(current))
@@ -9612,18 +9614,18 @@ var probes4 = [
           const inset = (value) => parseFloat(value) || 0;
           return box.height <= inside.height + inset(style.paddingTop) + inset(style.paddingBottom) + inset(style.borderTopWidth) + inset(style.borderBottomWidth) + 2 && box.width <= inside.width + inset(style.paddingLeft) + inset(style.paddingRight) + inset(style.borderLeftWidth) + inset(style.borderRightWidth) + 2;
         };
-        for (const pre of root.querySelectorAll("pre")) {
+        for (const pre of root.matches("pre") ? [root] : root.querySelectorAll("pre")) {
           if (!pre.checkVisibility({ visibilityProperty: true }) || !pre.textContent?.trim())
             continue;
           let panel = pre;
-          while (panel.parentElement && root.contains(panel.parentElement) && color(getComputedStyle(panel).backgroundColor)[3] === 0 && !hasEdge(panel) && owns(panel.parentElement, panel, pre))
+          while (panel.parentElement && panel.parentElement !== document.body && color(getComputedStyle(panel).backgroundColor)[3] === 0 && !hasEdge(panel) && owns(panel.parentElement, panel, pre))
             panel = panel.parentElement;
-          if (!panel.parentElement || panel === root)
+          if (!panel.parentElement)
             continue;
           if (color(getComputedStyle(panel).backgroundColor)[3] === 0 && !hasEdge(panel))
             continue;
           const initial = getComputedStyle(panel).backgroundColor;
-          for (let ancestor = panel.parentElement;ancestor && ancestor !== root; ancestor = ancestor.parentElement) {
+          for (let ancestor = panel.parentElement;ancestor && ancestor !== document.body; ancestor = ancestor.parentElement) {
             if (hasEdge(panel))
               break;
             if (!owns(ancestor, panel, pre))
@@ -21187,12 +21189,14 @@ var probeList3 = [
           let measured = false;
           let offscreen = false;
           const pending = [];
-          for (let ancestor = pre;ancestor && root.contains(ancestor); ancestor = ancestor.parentElement) {
+          for (let ancestor = pre;ancestor; ancestor = ancestor.parentElement) {
             const style = getComputedStyle(ancestor);
             if (!["auto", "scroll", "hidden", "clip"].includes(style.overflowY) && style.maskImage === "none")
               continue;
             const rect = ancestor.getBoundingClientRect();
-            const top = rect.top + ancestor.clientTop, bottom = top + ancestor.clientHeight;
+            const drawn = ancestor instanceof HTMLElement && ancestor.offsetHeight ? rect.height / ancestor.offsetHeight : 1;
+            const scale = Math.abs(drawn - 1) < 0.01 ? 1 : drawn;
+            const top = rect.top + ancestor.clientTop * scale, bottom = top + ancestor.clientHeight * scale;
             if (line.bottom <= top || line.top >= bottom) {
               offscreen = true;
               break;
@@ -21202,7 +21206,7 @@ var probeList3 = [
             const downward = mask.startsWith("linear-gradient(") && (!direction || direction === "to bottom" || direction === "180deg") && !/\)\s*,\s*(?:[\w-]*gradient|url|image-set)\(/i.test(mask);
             let fade = 0;
             if (downward) {
-              const height = bottom - top;
+              const height = ancestor.clientHeight;
               const stops = mask.slice(mask.indexOf("(") + 1, -1).split(/,\s*(?![^(]*\))/);
               if (direction)
                 stops.shift();
@@ -21216,7 +21220,7 @@ var probeList3 = [
                   unknownMask = true;
                   break;
                 }
-                const y = Math.max(previous?.y ?? -Infinity, top + offset);
+                const y = Math.max(previous?.y ?? -Infinity, top + offset * scale);
                 const translucent = stop.startsWith("rgba(");
                 if (previous && (previous.translucent || translucent) && Math.min(line.bottom, y) > Math.max(line.top, previous.y) + 1) {
                   fade = bottom - previous.y;
