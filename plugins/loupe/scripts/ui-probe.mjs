@@ -4531,6 +4531,7 @@ var probes = [
       const outcome = await scope.evaluate((root) => {
         const native = "a[href],area[href],button,input,select,textarea,summary,label,option";
         const interactiveRoles = new Set([
+          "slider",
           "button",
           "link",
           "tab",
@@ -4572,6 +4573,14 @@ var probes = [
           const focusable = element.tabIndex >= 0 || element.tabIndex === -1 && element.hasAttribute("tabindex") && rovingRoles.has(role);
           if (interactiveRoles.has(role) && focusable)
             continue;
+          if (role === "option" && element.id) {
+            const list = element.closest('[role="listbox"]');
+            if (list?.id && [...document.querySelectorAll("[aria-controls][aria-activedescendant]")].some((owner) => {
+              const active = document.getElementById(owner.getAttribute("aria-activedescendant"));
+              return owner.tabIndex >= 0 && owner.checkVisibility() && owner.getAttribute("aria-controls").split(/\s+/).includes(list.id) && active?.matches('[role="option"]') && list.contains(active);
+            }))
+              continue;
+          }
           findings.push({
             message: `cursor: pointer on a non-interactive element (role "${role || "none"}", tabIndex ${element.tabIndex}); needs tabIndex >= 0 and a role of button, link, tab, menuitem, checkbox or switch`,
             element: `${element.tagName.toLowerCase()}${element.id ? `#${element.id}` : ""}`
@@ -5122,45 +5131,61 @@ var probes2 = [
       const outcome = await scope.evaluate((root) => {
         const findings = [];
         let measured = 0;
-        for (const current of root.querySelectorAll('[aria-current]:not([aria-current="false"])')) {
+        const currentSelector = '[aria-current]:not([aria-current="false"])';
+        const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+        if (!canvas)
+          return { findings, measured };
+        const visibleInk = (color) => {
+          canvas.clearRect(0, 0, 1, 1);
+          canvas.fillStyle = color;
+          canvas.fillRect(0, 0, 1, 1);
+          return canvas.getImageData(0, 0, 1, 1).data[3] > 0;
+        };
+        const visible = (element) => element.checkVisibility({ visibilityProperty: true, opacityProperty: true });
+        const rule = (element, pseudo) => {
+          if (!visible(element))
+            return null;
+          const style = getComputedStyle(element, pseudo);
+          if (pseudo && (style.content === "none" || style.content === "normal" || style.display === "none" || style.visibility !== "visible" || Number(style.opacity) === 0))
+            return null;
+          const stroke = parseFloat(style.borderBottomWidth) > 0 && !["none", "hidden"].includes(style.borderBottomStyle) && visibleInk(style.borderBottomColor);
+          const height = parseFloat(style.height);
+          const stripe = pseudo && height > 0 && height <= 2 && visibleInk(style.backgroundColor);
+          if (!stroke && !stripe)
+            return null;
+          const left = pseudo ? parseFloat(style.left) : 0;
+          const right = pseudo ? parseFloat(style.right) : 0;
+          const box = element.getBoundingClientRect();
+          if (!(box.width > left + right))
+            return null;
+          return { left: box.left + left, right: box.right - right };
+        };
+        const divider = (element) => rule(element, "::after") ?? rule(element);
+        for (const current of root.querySelectorAll(currentSelector)) {
           const row = current.closest('li,[role="listitem"]');
           const list = row?.parentElement;
-          if (!row || !list || !row.checkVisibility())
+          if (!row || !list || !visible(current))
             continue;
-          const ancestors = [];
-          for (let node = current.parentElement;node && node !== list; node = node.parentElement)
-            ancestors.push(node);
-          const paint = [row, ...ancestors.filter((node) => node !== row), current].find((element) => {
-            const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
-            if (!canvas)
-              return false;
-            canvas.fillStyle = getComputedStyle(element).backgroundColor;
-            canvas.fillRect(0, 0, 1, 1);
-            return canvas.getImageData(0, 0, 1, 1).data[3] > 0;
+          const heading = list.previousElementSibling;
+          if (!heading || heading.matches('ul,ol,[role="list"]'))
+            continue;
+          const groupEdge = divider(heading);
+          if (!groupEdge)
+            continue;
+          const rows = [...list.children].filter((item) => item.matches('li,[role="listitem"]') && visible(item));
+          const rowEdge = divider(row) ?? rows.map(divider).find((edge) => edge !== null);
+          if (!rowEdge)
+            continue;
+          const rowFill = getComputedStyle(row).backgroundColor;
+          const shared = rows.some((other) => other !== row && !other.matches(currentSelector) && !other.querySelector(currentSelector) && getComputedStyle(other).backgroundColor === rowFill);
+          const path = [];
+          for (let node = current;node && node !== list; node = node.parentElement)
+            path.push(node);
+          const paint = path.reverse().find((element) => {
+            const fill = getComputedStyle(element).backgroundColor;
+            return (!shared || fill !== rowFill) && visibleInk(fill);
           });
           if (!paint)
-            continue;
-          const edge = (element, pseudo) => {
-            const box = element.getBoundingClientRect();
-            const style = getComputedStyle(element, pseudo);
-            if (pseudo && (style.content === "none" || style.content === "normal" || style.borderBottomStyle === "none" && (parseFloat(style.height) <= 0 || style.backgroundColor === "rgba(0, 0, 0, 0)")))
-              return null;
-            if (!pseudo && style.borderBottomStyle === "none")
-              return null;
-            if (pseudo && parseFloat(style.height) > 2 && style.borderBottomStyle === "none")
-              return null;
-            const left = pseudo ? parseFloat(style.left) : 0;
-            const right = pseudo ? parseFloat(style.right) : 0;
-            if (!Number.isFinite(left) || !Number.isFinite(right))
-              return null;
-            return { left: box.left + left, right: box.right - right };
-          };
-          const rowEdge = [...list.children].flatMap((item) => [edge(item, "::after"), edge(item)]).find((value) => value !== null);
-          const group = list.parentElement;
-          if (!group)
-            continue;
-          const groupEdge = [...group.children].filter((item) => item !== list && !item.contains(list)).flatMap((item) => [edge(item, "::after"), edge(item)]).find((value) => value !== null);
-          if (!rowEdge || !groupEdge)
             continue;
           const box = paint.getBoundingClientRect();
           measured++;
@@ -5201,6 +5226,9 @@ var probes2 = [
         const findings = [];
         let pairs = 0;
         for (const icon of icons) {
+          const action = icon.closest('button, a[href], [role="button"]');
+          if (action && !action.textContent?.trim())
+            continue;
           let anchor = icon;
           let owner = icon.parentElement;
           for (let depth = 0;owner && owner !== root.parentElement && depth < 3 && !owner.textContent?.trim(); depth++) {
@@ -5889,7 +5917,7 @@ var probes2 = [
         const groups = [...root.querySelectorAll("label")].map((label) => ({
           label,
           field: label.control
-        })).filter((group) => !!group.field && group.label.getBoundingClientRect().height > 0 && group.field.getBoundingClientRect().height > 0);
+        })).filter((group) => !!group.field && group.label.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && group.label.getBoundingClientRect().height > 1 && group.label.getBoundingClientRect().width > 1 && group.field.getBoundingClientRect().height > 0);
         const findings = [];
         let compared = 0;
         for (let index = 0;index < groups.length - 1; index++) {
@@ -8087,15 +8115,27 @@ var probes4 = [
           canvas.fillRect(0, 0, 1, 1);
           return [...canvas.getImageData(0, 0, 1, 1).data];
         };
-        const blend = (top, bottom) => {
-          const alpha = (top[3] ?? 0) / 255;
-          return [0, 1, 2].map((i) => (top[i] ?? 0) * alpha + (bottom[i] ?? 255) * (1 - alpha));
-        };
-        const backdrop = (node) => {
-          if (!node)
-            return [255, 255, 255];
-          const fill = color(getComputedStyle(node).backgroundColor);
-          return blend(fill, backdrop(node.parentElement));
+        const backdrop = (node, edge) => {
+          canvas.save();
+          canvas.clearRect(0, 0, 1, 1);
+          if (edge)
+            canvas.putImageData(new ImageData(new Uint8ClampedArray(edge), 1, 1), 0, 0);
+          for (let surface = node;surface; surface = surface.parentElement) {
+            const style = getComputedStyle(surface);
+            canvas.globalCompositeOperation = "destination-over";
+            canvas.fillStyle = style.backgroundColor;
+            canvas.fillRect(0, 0, 1, 1);
+            if (Number(style.opacity) < 1) {
+              canvas.globalCompositeOperation = "destination-in";
+              canvas.fillStyle = "rgba(0,0,0," + style.opacity + ")";
+              canvas.fillRect(0, 0, 1, 1);
+            }
+          }
+          canvas.globalCompositeOperation = "destination-over";
+          canvas.fillStyle = "white";
+          canvas.fillRect(0, 0, 1, 1);
+          canvas.restore();
+          return [...canvas.getImageData(0, 0, 1, 1).data.slice(0, 3)];
         };
         const luminance = (rgb) => rgb.reduce((sum, value, index) => {
           const channel = value / 255;
@@ -8107,7 +8147,7 @@ var probes4 = [
         };
         const shadowEdge = (element) => {
           const pseudo = getComputedStyle(element, "::after");
-          if (pseudo.content === "none" || pseudo.content === "normal" || !pseudo.boxShadow.includes("inset"))
+          if (pseudo.content === "none" || pseudo.content === "normal" || pseudo.display === "none" || pseudo.visibility !== "visible" || Number(pseudo.opacity) === 0 || !pseudo.boxShadow.includes("inset"))
             return null;
           if ([pseudo.left, pseudo.right, pseudo.top, pseudo.bottom].some((edge) => !Number.isFinite(parseFloat(edge)) || Math.abs(parseFloat(edge)) > 2))
             return null;
@@ -8117,35 +8157,44 @@ var probes4 = [
           const lengths = pseudo.boxShadow.replace(match[0], "").match(/-?[\d.]+px/g)?.map(parseFloat) ?? [];
           if (lengths.length < 4 || lengths[0] !== 0 || lengths[1] !== 0 || lengths[2] !== 0 || (lengths[3] ?? 0) < 1)
             return null;
-          return match[0];
+          const ink = color(match[0]);
+          ink[3] = (ink[3] ?? 0) * Number(pseudo.opacity);
+          return ink[3] > 0 ? ink : null;
         };
         const hasEdge = (element) => {
           const style = getComputedStyle(element);
           const values = style;
           return ["Top", "Right", "Bottom", "Left"].some((side) => values[`border${side}Style`] !== "none" && parseFloat(values[`border${side}Width`] ?? "0") >= 1 && (color(values[`border${side}Color`] ?? "transparent")[3] ?? 0) > 0) || shadowEdge(element) !== null;
         };
+        const owns = (wrapper, child, pre) => {
+          if (wrapper.textContent?.trim() !== pre.textContent?.trim())
+            return false;
+          const box = wrapper.getBoundingClientRect(), inside = child.getBoundingClientRect();
+          const style = getComputedStyle(wrapper);
+          const inset = (value) => parseFloat(value) || 0;
+          return box.height <= inside.height + inset(style.paddingTop) + inset(style.paddingBottom) + inset(style.borderTopWidth) + inset(style.borderBottomWidth) + 2 && box.width <= inside.width + inset(style.paddingLeft) + inset(style.paddingRight) + inset(style.borderLeftWidth) + inset(style.borderRightWidth) + 2;
+        };
         for (const pre of root.querySelectorAll("pre")) {
           if (!pre.checkVisibility({ visibilityProperty: true }) || !pre.textContent?.trim())
             continue;
           let panel = pre;
-          while (panel.parentElement && root.contains(panel.parentElement) && color(getComputedStyle(panel).backgroundColor)[3] === 0 && !hasEdge(panel))
+          while (panel.parentElement && root.contains(panel.parentElement) && color(getComputedStyle(panel).backgroundColor)[3] === 0 && !hasEdge(panel) && owns(panel.parentElement, panel, pre))
             panel = panel.parentElement;
           if (!panel.parentElement || panel === root)
+            continue;
+          if (color(getComputedStyle(panel).backgroundColor)[3] === 0 && !hasEdge(panel))
             continue;
           const initial = getComputedStyle(panel).backgroundColor;
           for (let ancestor = panel.parentElement;ancestor && ancestor !== root; ancestor = ancestor.parentElement) {
             if (hasEdge(panel))
               break;
+            if (!owns(ancestor, panel, pre))
+              break;
             const fill = color(getComputedStyle(ancestor).backgroundColor);
             if ((fill[3] ?? 0) === 0) {
-              if (hasEdge(ancestor) && ancestor.textContent?.trim() === pre.textContent?.trim()) {
-                const wrapper = ancestor.getBoundingClientRect(), child = panel.getBoundingClientRect();
-                const style = getComputedStyle(ancestor);
-                const inset = (value) => parseFloat(value) || 0;
-                if (wrapper.height <= child.height + inset(style.paddingTop) + inset(style.paddingBottom) + inset(style.borderTopWidth) + inset(style.borderBottomWidth) + 2 && wrapper.width <= child.width + inset(style.paddingLeft) + inset(style.paddingRight) + inset(style.borderLeftWidth) + inset(style.borderRightWidth) + 2) {
-                  panel = ancestor;
-                  break;
-                }
+              if (hasEdge(ancestor)) {
+                panel = ancestor;
+                break;
               }
               continue;
             }
@@ -8160,17 +8209,16 @@ var probes4 = [
             continue;
           const outside = backdrop(panel.parentElement);
           const inside = backdrop(pre);
-          const edgeBackground = backdrop(panel);
           const style = getComputedStyle(panel);
           const border = ["Top", "Right", "Bottom", "Left"].map((side) => {
             const values = style;
             if (values[`border${side}Style`] === "none" || parseFloat(values[`border${side}Width`] ?? "0") < 1)
               return 1;
-            return contrast(blend(color(values[`border${side}Color`] ?? "transparent"), edgeBackground), outside);
+            return contrast(backdrop(panel, color(values[`border${side}Color`] ?? "transparent")), outside);
           });
           seen++;
           const shadowColor = shadowEdge(panel);
-          const shadowRatio = shadowColor ? contrast(blend(color(shadowColor), edgeBackground), outside) : 1;
+          const shadowRatio = shadowColor ? contrast(backdrop(panel, shadowColor), outside) : 1;
           const fillRatio = contrast(inside, outside), edgeRatio = Math.max(Math.min(...border), shadowRatio);
           if (fillRatio < 1.2 && edgeRatio < 1.5)
             findings.push({ element: panel.tagName.toLowerCase(), message: `inset code panel fill is ${fillRatio.toFixed(2)}:1 against its surroundings and its weakest border is ${edgeRatio.toFixed(2)}:1` });
@@ -8429,14 +8477,15 @@ var probes4 = [
             const priorPriority = control.style.getPropertyPriority("transition");
             control.style.setProperty("transition", "none", "important");
             const disabledLook = read(control);
+            const disabled = control.getAttribute("disabled");
             if (native)
-              control.toggleAttribute("disabled", false);
-            else
-              control.setAttribute("aria-disabled", "false");
+              control.removeAttribute("disabled");
+            if (aria)
+              control.removeAttribute("aria-disabled");
             const enabledLook = read(control);
-            if (native)
-              control.toggleAttribute("disabled", true);
-            else
+            if (disabled !== null)
+              control.setAttribute("disabled", disabled);
+            if (aria)
               control.setAttribute("aria-disabled", "true");
             if (priorTransition)
               control.style.setProperty("transition", priorTransition, priorPriority);
@@ -11624,7 +11673,7 @@ var probes8 = [
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
         for (let node = walker.nextNode();node && runs.length < 3000; node = walker.nextNode()) {
           const parent = node.parentElement;
-          if ((node.textContent ?? "").trim() && parent && !parent.closest("script, style, noscript") && parent.checkVisibility())
+          if ((node.textContent ?? "").trim() && parent && !parent.closest("script, style, noscript") && parent.checkVisibility({ opacityProperty: true, visibilityProperty: true }))
             runs.push(node);
         }
         const onScreen = (box, node) => {
@@ -16398,6 +16447,9 @@ function checkHiddenOffsets(root) {
       const edge = whole ? fromEnd ? innerWidth : 0 : axis === "y" ? box.top + region.clientTop * scale : fromEnd ? box.left + (region.clientLeft + region.clientWidth) * scale : box.left + region.clientLeft * scale;
       const hiddenPart = (rect, owner) => {
         let { top, bottom, left, right } = rect;
+        if (axis === "y" && owner !== region && getComputedStyle(owner).display === "block") {
+          top = Math.max(top, owner.getBoundingClientRect().top);
+        }
         for (let element = owner;element && element !== region; element = element.parentElement) {
           const own = getComputedStyle(element);
           if (/fixed|sticky/.test(own.position))
@@ -16725,7 +16777,7 @@ var probes14 = [
           const style = getComputedStyle(sticky);
           if (style.position !== "sticky")
             continue;
-          if (!sticky.checkVisibility())
+          if (!sticky.checkVisibility({ opacityProperty: true, visibilityProperty: true }))
             continue;
           seen++;
           const label = `${sticky.tagName.toLowerCase()}${sticky.id ? `#${sticky.id}` : ""}`;
@@ -19748,7 +19800,7 @@ var probes17 = [
         const next = controls.find((el) => el !== prev && isNext(el) && !notPager(el));
         const named = [
           ...root.querySelectorAll('[aria-label*="pagination" i], nav[aria-label*="page" i], [class*="pagination" i]')
-        ].find((el) => !/breadcrumb|table of contents/i.test(el.getAttribute("aria-label") ?? "") && el.querySelectorAll(controlSelector).length > 0);
+        ].find((el) => !/breadcrumb|table of contents|(?:on|in) (?:this|the) page/i.test(el.getAttribute("aria-label") ?? "") && el.querySelectorAll(controlSelector).length > 0);
         let region = named ?? null;
         if (!region && prev && next) {
           let node = prev;
@@ -20201,11 +20253,21 @@ var probeList3 = [
       const out = await scope.evaluate((root) => {
         const findings = [];
         let seen = 0;
-        for (const pre of root.querySelectorAll("pre")) {
-          if (!pre.checkVisibility({ visibilityProperty: true }))
+        const panels = new Set;
+        for (const control of document.querySelectorAll('[aria-expanded="true"][aria-controls]')) {
+          for (const id of (control.getAttribute("aria-controls") ?? "").split(/\s+/)) {
+            const panel = id && document.getElementById(id);
+            if (panel)
+              panels.add(panel);
+          }
+        }
+        for (const pre of root.matches("pre") ? [root] : root.querySelectorAll("pre")) {
+          if (!pre.checkVisibility({ visibilityProperty: true, opacityProperty: true }))
             continue;
-          const inDisclosure = pre.closest("details[open]") || [...root.querySelectorAll('[aria-expanded="true"][aria-controls]')].some((control) => (control.getAttribute("aria-controls") ?? "").split(/\s+/).some((id) => id && document.getElementById(id)?.contains(pre)));
-          if (!inDisclosure || pre.scrollTop > 0)
+          let disclosure = pre;
+          while (disclosure && !disclosure.matches("details[open]") && !panels.has(disclosure))
+            disclosure = disclosure.parentElement;
+          if (!disclosure)
             continue;
           const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
           let line;
@@ -20220,26 +20282,46 @@ var probeList3 = [
           }
           if (!line)
             continue;
+          let measured = false;
+          let offscreen = false;
+          const pending = [];
           for (let ancestor = pre;ancestor && root.contains(ancestor); ancestor = ancestor.parentElement) {
             const style = getComputedStyle(ancestor);
-            if (!["auto", "scroll", "hidden", "clip"].includes(style.overflowY))
+            if (!["auto", "scroll", "hidden", "clip"].includes(style.overflowY) && style.maskImage === "none")
               continue;
             const rect = ancestor.getBoundingClientRect();
             const top = rect.top + ancestor.clientTop, bottom = top + ancestor.clientHeight;
-            if (line.bottom <= top || line.top >= bottom)
+            if (line.bottom <= top || line.top >= bottom) {
+              offscreen = true;
               break;
-            const mask = style.maskImage;
-            const end = mask.match(/calc\(100% - ([\d.]+)px\)\s*,\s*(?:transparent|rgba\([^)]*,\s*0\))/i);
-            const fade = end ? Number(end[1]) : 0;
-            if (!fade && ancestor.scrollTop > 0)
-              break;
-            if (!fade && line.bottom <= bottom + 1)
-              continue;
-            seen++;
-            if (line.bottom > bottom + 1 || fade > 0 && line.bottom > bottom - fade + 1) {
-              findings.push({ element: "pre", message: `first output line ends at ${line.bottom.toFixed(1)}px; visible edge ${bottom.toFixed(1)}px and bottom fade begins at ${(bottom - fade).toFixed(1)}px` });
             }
-            break;
+            const mask = style.maskImage;
+            const direction = /^linear-gradient\((to [\w ]+|[-+\d.]+(?:deg|rad|grad|turn))\s*,/i.exec(mask)?.[1];
+            const downward = mask.startsWith("linear-gradient(") && (!direction || direction === "to bottom" || direction === "180deg") && !/\)\s*,\s*(?:[\w-]*gradient|url|image-set)\(/i.test(mask);
+            let fade = 0;
+            if (downward) {
+              const fades = /calc\(100% - ([\d.]+)px\)\s*,\s*(?:transparent|rgba\([^)]*,\s*0\))(?:\s+[\d.]+(?:px|%))?(?:\s*,\s*rgb\([^)]+\)(?:\s+([\d.]+)(px|%))?)?\s*(?=[,)])/gi;
+              for (const stop of mask.matchAll(fades)) {
+                const start = bottom - Number(stop[1]);
+                const end = !stop[2] ? bottom : top + Number(stop[2]) * (stop[3] === "%" ? (bottom - top) / 100 : 1);
+                if (Math.min(line.bottom, end) > Math.max(line.top, start) + 1) {
+                  fade = Number(stop[1]);
+                  break;
+                }
+              }
+            }
+            if (disclosure.contains(ancestor) && ancestor.scrollTop > 0) {
+              offscreen = true;
+              break;
+            }
+            measured = true;
+            if (line.top < top - 1 || line.bottom > bottom + 1 || fade > 0 && line.bottom > bottom - fade + 1) {
+              pending.push({ element: "pre", message: `first output line spans ${line.top.toFixed(1)}–${line.bottom.toFixed(1)}px; visible region ${top.toFixed(1)}–${bottom.toFixed(1)}px and bottom fade begins at ${(bottom - fade).toFixed(1)}px` });
+            }
+          }
+          if (!offscreen && measured) {
+            seen++;
+            findings.push(...pending);
           }
         }
         return { findings, seen };
@@ -20995,6 +21077,8 @@ var probeList3 = [
                 break;
             }
             const before = ancestors.map((ancestor) => ancestor.scrollWidth);
+            const boundary = ancestors.at(-1);
+            const widthBefore = boundary?.clientWidth;
             const documentBefore = document.documentElement.scrollWidth;
             const line = document.createTextNode(`
 ${"x".repeat(200)}`);
@@ -21007,7 +21091,10 @@ ${"x".repeat(200)}`);
                   element: "html"
                 });
               }
+              const contained = boundary && widthBefore !== undefined && ["auto", "scroll"].includes(getComputedStyle(boundary).overflowX) && boundary.clientWidth <= widthBefore + 1 && boundary.scrollWidth > boundary.clientWidth + 1 && ancestors.every((node) => node === boundary || getComputedStyle(node).overflowX === "visible");
               const style = getComputedStyle(block);
+              if (contained && style.overflowX === "visible")
+                continue;
               const scrolls = style.overflowX === "auto" || style.overflowX === "scroll";
               if (!scrolls && block.scrollWidth > block.clientWidth + 1) {
                 out.push({
