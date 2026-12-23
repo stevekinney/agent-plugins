@@ -66,7 +66,7 @@ node "<Loupe plugin root>/scripts/ui-verify.mjs" capture \
 - **Probes**: with no `--category` or `--rules`, the script runs every rendered-measurement check at each width and theme, after the page's steps, and lists the scripted-interaction checks it did not run under Not verified. `--category` narrows that to the areas the change touched, the same keys as the `ui-rules` cards, and also runs the scripted-interaction checks in them. An unknown key is an error that lists the valid ones.
 - For an editor or form, keep the default measurement set or include `forms` and `copy` when filtering. A capture limited to `overflow,touch` misses short menus (UI-046), repeated empty captions (UI-287) and a setting name echoed beside its action (UI-288). Check the select arrow visually (UI-289). Capture the empty group, one edited value, and any preview before applying it.
 - Capture sibling views together at matching widths and themes (UI-290). Switch back and compare navigation and the first content edge. Check the selected segment at both ends. A control that only belongs to one view goes inside it. Ordinary internal links should preserve Back navigation (UI-167).
-- Inspect forms with panels open and controls disabled. Compare actions with their input, excluding the label (UI-013). For short menus, show the same control with a real larger inventory if it varies (UI-046).
+- Inspect forms with panels open and controls disabled. Compare actions with their input, excluding the label (UI-013). In every row that mixes a field, a select and buttons, compare their heights, then the lines their labels sit on (UI-162). Hover one of each kind of row and button with a `hover:` step and look for the change (UI-058). For short menus, show the same control with a real larger inventory if it varies (UI-046).
 - Check first use, populated, filtered and zero-match collections separately (UI-061, UI-291, UI-293). Find the action inside the empty space and try it. Compare wide filter rows with their available space. Inspect task-oriented documentation at full desktop width. Compare alternate editors for the same gesture, controls hidden behind redundant tabs and inline help that shifts the workspace.
 - Read generated and accessible copy as well as labels. Replace middle dots with meaning or layout (UI-292).
 - Before opening help, quote each unfamiliar action and predict what changes, where and when. Check both states against the preview. Flag a second plausible interpretation (UI-295). Look for a question mark beside the topic, a specific accessible name and focus returning on dismissal. A detected graphic still needs visual inspection (UI-294).
@@ -115,11 +115,17 @@ The script refuses while any capture is unjudged, and the report lists any verdi
 
 Your own verdicts are not the review. You know what the screen is supposed to look like, and that is what stops you seeing it. For every change a person can see, and for every page a person asked you to check, get the captures in front of a reviewer that has not seen your work, after your verdicts are written and before you report. The only changes that skip it are ones that alter no rendered pixel.
 
+Two reviews run, and the first one is the one that says whether the page is any good.
+
+**First look.** Dispatch the read-only `first-look` agent with only the captures of the changed pages as they are now: each page at phone and desktop width, up to eight images to a dispatch, unlabelled beyond page and width. Never give it a before capture, the comparison, a change summary, or a list of settled points. A reviewer shown before and after answers "is it better?", and a page can be better and still be a mess. Fix every finding or say in the report why it stays; its one-word verdict runs harsh, so act on what it found and not on the word. Do this before the detailed review, so that review sees the repaired page.
+
+**Detailed review.** Then:
+
 - **Claude Code**: dispatch the read-only `ui-reviewer` agent.
-- **Codex**: run the same review as a fresh read-only role in the current session, following `<Loupe plugin root>/agents/ui-reviewer.md`. It uses only read-only inspection, judges each capture before opening comparisons, and returns `Not reviewed` for anything the evidence cannot establish.
+- **Codex**: run each review as its own fresh read-only role, the first look following `<Loupe plugin root>/agents/first-look.md` and the detailed one following `<Loupe plugin root>/agents/ui-reviewer.md`. The detailed one uses only read-only inspection, judges each capture before opening comparisons, and returns `Not reviewed` for anything the evidence cannot establish.
 - **With Peanut Gallery**: when it owns the design review, hand it this record and use its required independent reviewer in place of this one.
 
-Give the reviewer the record folder, which cells are neighbours and not part of the change, the design or design rows if there are any, and the changed source paths. Don't tell it what you changed or what you think is wrong: that would teach it to see what you see. Require the nine-section report the agent file specifies.
+Give the detailed reviewer the record folder, which cells are neighbours and not part of the change, the design or design rows if there are any, and the changed source paths. Don't tell it what you changed or what you think is wrong: that would teach it to see what you see. Require the nine-section report the agent file specifies.
 
 ## Repair
 
@@ -141,6 +147,7 @@ Report to the person from that output:
 
 - what you captured, with the environment line exactly as the script printed it;
 - each blocker you fixed and each one left;
+- what the first look found on each page, and each finding you fixed or left;
 - the reviewer's disposition and each finding you fixed or left, or that no review ran and why;
 - everything under the reviewer's Show the person heading, each with its capture, unanswered;
 - the capture files for the main states, so the person can look without running anything;
